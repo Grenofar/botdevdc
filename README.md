@@ -50,8 +50,9 @@ développeurs :
   (avatar, pseudo, numéro de membre) dans un salon dédié en renvoyant vers
   le salon des règles — embed structuré aux couleurs du serveur (icône,
   footer), pas juste un mur de texte. Un bouton d'acceptation y attribue le
-  rôle « Membre ». L'annonce ne se poste qu'**une seule fois par personne**
-  (mémorisé sur disque) — reste silencieux si quelqu'un quitte puis revient.
+  rôle « Membre ». Anti-spam : **au plus une annonce par personne par 24h**
+  (mémorisé sur disque) — un leave/rejoin répété dans la journée ne spamme
+  pas le salon d'arrivée.
   C'est la base du serveur : avant d'accepter les règles, un nouveau membre
   ne voit rien d'autre que le salon des règles.
 - **`antiraid-bot.js`** — détecte les vagues d'arrivées suspectes (raid) et
@@ -403,11 +404,12 @@ conséquence automatique.
 **Bienvenue** : l'embed de règlement (icône du serveur, sections
 Règles/Modération/Anti-raid, footer) se poste tout seul dans
 `WELCOME_CHANNEL_ID` au démarrage du bot. Chaque nouvelle arrivée déclenche
-en plus une annonce (avatar, pseudo, "Membre n° X") dans
-`WELCOME_ARRIVAL_CHANNEL_ID`, avec un lien vers le salon des règles —
-**une seule fois par personne** (mémorisé dans `data/welcome-announced.json`),
-pour éviter le spam si quelqu'un rejoint/quitte/rejoint le serveur
-plusieurs fois. Le bouton ✅ (après lecture des règles) attribue le rôle
+en plus une annonce (avatar, @pseudo, "Membre n° X", lien vers le salon des
+règles pour débloquer le rôle Membre) dans `WELCOME_ARRIVAL_CHANNEL_ID` —
+**au plus une fois par 24h par personne** (mémorisé dans
+`data/welcome-announced.json`), pour éviter le spam si quelqu'un
+rejoint/quitte/rejoint le serveur plusieurs fois dans la journée. Le
+bouton ✅ (après lecture des règles) attribue le rôle
 Membre — configure les permissions de tes salons pour qu'ils exigent ce
 rôle si tu veux vraiment bloquer l'accès avant vérification (voir la
 section "La base du serveur" plus haut).

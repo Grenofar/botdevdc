@@ -16,6 +16,7 @@ const RULES_TITLE = "📜 Règlement du serveur";
 const BRAND_COLOR = 0x5865f2;
 const ANNOUNCED_FILE = "welcome-announced.json";
 const STATE_FILE = "welcome-state.json";
+const ANNOUNCE_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 
 function startWelcomeBot() {
   let discordToken, welcomeChannelId, verifiedRoleId, arrivalChannelId;
@@ -29,11 +30,13 @@ function startWelcomeBot() {
     return;
   }
 
-  // Qui a déjà eu droit à l'annonce d'arrivée — évite de re-poster à chaque
-  // fois si quelqu'un rejoint/quitte/rejoint le serveur en boucle.
-  const announcedUserIds = new Set(loadJSON(ANNOUNCED_FILE, []));
+  // Anti-spam : au plus 1 message d'arrivée par jour par personne, pour
+  // éviter qu'un leave/rejoin répété (volontaire ou via un raid) ne spam le
+  // salon d'arrivée. Map userId -> timestamp du dernier message envoyé,
+  // persistée pour survivre à un redémarrage.
+  const lastAnnouncedByUser = new Map(Object.entries(loadJSON(ANNOUNCED_FILE, {})));
   function persistAnnounced() {
-    saveJSON(ANNOUNCED_FILE, [...announcedUserIds]);
+    saveJSON(ANNOUNCED_FILE, Object.fromEntries(lastAnnouncedByUser));
   }
 
   // Retient l'ID du message de règles plutôt que de le rechercher parmi
@@ -125,20 +128,25 @@ function startWelcomeBot() {
   client.on("guildMemberAdd", async (member) => {
     const channel = member.guild.channels.cache.get(arrivalChannelId);
     if (!channel) return;
-    if (announcedUserIds.has(member.id)) return;
-    announcedUserIds.add(member.id);
+
+    const now = Date.now();
+    const lastAnnounced = lastAnnouncedByUser.get(member.id);
+    if (lastAnnounced && now - lastAnnounced < ANNOUNCE_COOLDOWN_MS) return;
+    lastAnnouncedByUser.set(member.id, now);
     persistAnnounced();
 
     const guildIconURL = member.guild.iconURL({ size: 256 }) ?? undefined;
 
     const embed = new EmbedBuilder()
       .setColor(0x57f287)
-      .setAuthor({ name: member.user.username, iconURL: member.displayAvatarURL({ size: 256 }) })
+      .setAuthor({ name: `@${member.user.username}`, iconURL: member.displayAvatarURL({ size: 256 }) })
       .setThumbnail(member.displayAvatarURL({ size: 256 }))
       .setTitle("👋 Nouvelle arrivée sur le serveur")
       .setDescription(
         `Bienvenue ${member} !\n\n` +
-          `Direction <#${welcomeChannelId}> pour lire le règlement et débloquer l'accès complet au serveur.`
+          `Direction <#${welcomeChannelId}> pour accepter les règles et débloquer le rôle Membre ` +
+          "(accès à tous les salons publics du serveur).\n\n" +
+          "Profite bien de ton séjour ! 🎉"
       )
       .addFields({ name: "Membre n°", value: `${member.guild.memberCount}`, inline: true })
       .setFooter({ text: member.guild.name, iconURL: guildIconURL })
