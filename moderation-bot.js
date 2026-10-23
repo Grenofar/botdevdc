@@ -3,7 +3,6 @@
 const {
   Client,
   GatewayIntentBits,
-  Partials,
   PermissionFlagsBits,
   ApplicationCommandOptionType,
   ChannelType,
@@ -127,23 +126,21 @@ function startModerationBot() {
     saveJSON(STATE_FILE, modState);
   }
 
-  // Ce Client est aussi partagé par tickets-bot.js, chat-bot.js et
-  // antiraid-bot.js (voir startTicketsBot/startChatBot/startAntiRaidBot) —
-  // les intents couvrent donc l'union de ce que les quatre utilisent, pas
-  // seulement la modération. GuildMembers et GuildPresences sont des
-  // intents privilégiés : à activer dans l'onglet Bot de CETTE application
-  // Discord (celle de la modération), en plus de Message Content Intent.
+  // Ce Client est aussi partagé par tickets-bot.js et antiraid-bot.js (voir
+  // startTicketsBot/startAntiRaidBot) — les intents couvrent donc l'union
+  // de ce que les trois utilisent, pas seulement la modération. GuildMembers
+  // et GuildPresences sont des intents privilégiés : à activer dans
+  // l'onglet Bot de CETTE application Discord (celle de la modération), en
+  // plus de Message Content Intent.
   const client = new Client({
     intents: [
       GatewayIntentBits.Guilds,
       GatewayIntentBits.GuildMessages,
       GatewayIntentBits.MessageContent,
       GatewayIntentBits.GuildVoiceStates,
-      GatewayIntentBits.DirectMessages,
       GatewayIntentBits.GuildMembers,
       GatewayIntentBits.GuildPresences,
     ],
-    partials: [Partials.Channel, Partials.Message],
   });
 
   // Supprime un salon vocal temporaire ~15s après qu'il soit redevenu vide
@@ -541,8 +538,18 @@ function startModerationBot() {
       const member = newState.member;
       if (!hubChannel || !member) return;
 
+      // Tout le monde doit pouvoir rejoindre et parler librement (vocal ou
+      // push-to-talk) dans ces salons — explicitement autorisé pour
+      // @everyone ici, par-dessus ce que la catégorie pourrait avoir en
+      // deny pour ces permissions précises (ex: un salon "sur demande
+      // seulement" ailleurs sur le serveur). Seul SetVoiceChannelStatus
+      // reste refusé à @everyone (réservé au créateur, voir plus bas).
       const overwrites = categorySyncedOverwrites(hubChannel.parent, [
-        { id: hubChannel.guild.roles.everyone.id, deny: [PermissionFlagsBits.SetVoiceChannelStatus] },
+        {
+          id: hubChannel.guild.roles.everyone.id,
+          allow: [PermissionFlagsBits.Connect, PermissionFlagsBits.Speak, PermissionFlagsBits.UseVAD, PermissionFlagsBits.Stream],
+          deny: [PermissionFlagsBits.SetVoiceChannelStatus],
+        },
         {
           id: member.id,
           allow: [
