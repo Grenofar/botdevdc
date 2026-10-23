@@ -26,15 +26,19 @@ développeurs :
   générés par l'IA) ; à la 2ᵉ infraction, bannissement automatique.
   `/ban-liste` affiche les membres actuellement bannis, `/deban <id>` en
   débannit un et réinitialise son compteur d'avertissements (permission
-  **Bannir des membres** requise pour les deux). Si `MOD_VOICE_HUB_CHANNEL_ID`
-  est configuré, ce même bot gère aussi un salon vocal "hub" : le rejoindre
-  crée un salon personnel (`🔊 Vocal de <pseudo>`) dans la même catégorie et
-  y déplace la personne — le plus récemment créé toujours en bas de la
-  catégorie (comportement par défaut de Discord), le plus vieux en haut.
-  Son créateur reçoit, sur ce salon précis et lui seul, les permissions
-  natives **Gérer les salons** (renommer) et **Déplacer des membres**
-  (déconnecter/kick) — aucune commande à taper, les menus Discord habituels
-  suffisent. Supprimé automatiquement ~15s après être redevenu vide.
+  **Bannir des membres** requise pour les deux) ; si `MOD_PANEL_CHANNEL_ID`
+  est configuré, un panneau de boutons équivalent (+ menu pour
+  `/quarantaine-lever`) est posté dans un salon admin, en plus des
+  commandes slash qui restent disponibles partout. Si
+  `MOD_VOICE_HUB_CHANNEL_ID` est configuré, ce même bot gère aussi un salon
+  vocal "hub" : le rejoindre crée un salon personnel (`🔊 Vocal de
+  <pseudo>`) dans la même catégorie et y déplace la personne — le plus
+  récemment créé toujours en bas de la catégorie (comportement par défaut
+  de Discord), le plus vieux en haut. Un panneau (Renommer / Kick / Statut
+  du salon) est posté dans le chat de ce salon vocal, utilisable uniquement
+  par son créateur — les permissions Discord natives correspondantes lui
+  sont aussi accordées sur ce salon précis, refusées à `@everyone`.
+  Supprimé automatiquement ~15s après être redevenu vide.
 - **`tickets-bot.js`** — commande `/ticket-panel` qui poste un bouton
   « Ouvrir un ticket ». Au clic, la personne reçoit un MP pour choisir entre
   **parler à l'IA** (salon texte créé immédiatement, Gemini aide sur le
@@ -196,6 +200,7 @@ imposer à ta place :
 | `MOD_DISCORD_TOKEN`          | oui    | Modération | Token du bot                                          |
 | `MOD_QUARANTINE_ROLE_ID`     | non    | Modération | Rôle quarantaine — si absent, ban direct sur scam/phishing |
 | `MOD_VOICE_HUB_CHANNEL_ID`   | non    | Modération | Salon vocal "hub" — le rejoindre crée un salon vocal personnel |
+| `MOD_PANEL_CHANNEL_ID`       | non    | Modération | Salon admin où poster le panneau de boutons (liste bannis/débannir/quarantaine) |
 | `TICKETS_DISCORD_TOKEN`      | oui    | Tickets    | Token du bot                                          |
 | `TICKETS_STAFF_ROLE_ID`      | oui    | Tickets ; optionnel pour Chat | Rôle qui a accès aux tickets — si défini, donne aussi au staff accès aux fils IA privés (Chat) |
 | `TICKETS_REQUESTER_ROLE_ID`  | oui    | Tickets    | Rôle attribué pendant qu'un ticket est ouvert          |
@@ -332,6 +337,19 @@ copie l'ID depuis `/ban-liste` — et remet son compteur d'avertissements à
 zéro, pour éviter qu'une infraction mineure le re-bannisse instantanément
 au seuil déjà atteint.
 
+**Panneau admin** : si `MOD_PANEL_CHANNEL_ID` est configuré, ce panneau se
+poste tout seul dans ce salon au démarrage — trois contrôles : **📋 Liste
+des bannis** et **🔓 Débannir** (ouvre une fenêtre pour taper l'ID),
+réservés à la permission **Bannir des membres** ; **🔓 Lever une
+quarantaine** (menu pour choisir directement un membre, visible seulement
+si `MOD_QUARANTINE_ROLE_ID` est configuré), réservé à **Gérer les rôles**.
+Les commandes slash restent toujours disponibles en parallèle, où que tu
+sois — ce panneau est une commodité, pas un remplacement. La restriction
+"admins uniquement" du salon lui-même est une permission Discord à poser
+toi-même (le bot vérifie déjà la permission requise à chaque clic, donc
+rien ne casse si quelqu'un d'autre voit le salon par erreur, mais autant
+le garder propre).
+
 **Anti-scam/phishing** : détection par motifs (regex), pas par Gemini —
 faux liens Nitro/Discord/Steam (`discrod`, `dlscord-nitro`,
 `steamcommunlty`, etc.). Ne touche jamais au compteur d'avertissements
@@ -362,17 +380,35 @@ le rejoint, le bot crée un salon personnel (`🔊 Vocal de <pseudo>`) dans la
 **même catégorie** et l'y déplace immédiatement — le hub lui-même reste
 disponible pour la prochaine personne. Le nouveau salon apparaît toujours
 en bas de la catégorie (comportement par défaut de Discord à la création),
-donc les plus anciens restent au-dessus. Sur ce salon précis, et lui seul,
-le créateur reçoit les permissions **Gérer les salons** (renommer via le
-menu ⚙️ du salon, comme pour n'importe quel salon) et **Déplacer des
-membres** (clic droit sur quelqu'un dans le salon → Déconnecter) — aucune
-commande à taper, ce sont les menus natifs Discord. Le salon se supprime
-automatiquement ~15s après être redevenu vide (y compris si le créateur
-part en laissant d'autres personnes dedans — il reste juste vide une fois
-qu'elles partent aussi). État des propriétaires gardé en mémoire
-uniquement (pas persisté) : un redémarrage du bot pendant qu'un salon
-temporaire existe le laisse orphelin (plus de suppression automatique pour
-celui-là), cas limite acceptable pour des salons éphémères.
+donc les plus anciens restent au-dessus.
+
+Un panneau de 3 boutons est posté dans le **chat intégré** de ce salon
+vocal (chaque salon vocal Discord a son propre chat texte), utilisable
+uniquement par son créateur — un clic par quelqu'un d'autre répond juste
+"Seul·e le créateur de ce salon peut faire ça" :
+- **✏️ Renommer** — ouvre une fenêtre pour taper le nouveau nom.
+- **👋 Kick** — propose un menu avec les personnes actuellement dans le
+  salon (sauf toi-même) ; en choisir une la déconnecte du vocal.
+- **💬 Statut du salon** — ouvre une fenêtre pour définir (ou effacer, en
+  laissant vide) le statut affiché sous le nom du salon dans la liste des
+  salons.
+
+Sur ce salon précis, et lui seul, le créateur reçoit aussi les permissions
+Discord natives correspondantes (**Gérer les salons**, **Déplacer des
+membres**, **Définir le statut du salon**) — il peut donc aussi bien
+utiliser les menus natifs Discord (⚙️ du salon, clic droit → Déconnecter)
+que les boutons, au choix. `@everyone` se voit explicitement refuser
+**Définir le statut du salon** sur ce salon : sans ça, n'importe qui
+connecté pourrait changer le statut via le menu natif Discord, pas
+seulement le créateur.
+
+Le salon se supprime automatiquement ~15s après être redevenu vide (y
+compris si le créateur part en laissant d'autres personnes dedans — il
+reste juste vide une fois qu'elles partent aussi). État des propriétaires
+gardé en mémoire uniquement (pas persisté) : un redémarrage du bot pendant
+qu'un salon temporaire existe le laisse orphelin (plus de suppression
+automatique pour celui-là), cas limite acceptable pour des salons
+éphémères.
 
 ⚠️ **Vocal non couvert** : la modération de ton ne s'applique qu'au texte. Un bot
 ne peut être que dans un seul salon vocal à la fois par serveur, et

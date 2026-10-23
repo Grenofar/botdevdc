@@ -6,6 +6,16 @@ const {
   PermissionFlagsBits,
   ApplicationCommandOptionType,
   ChannelType,
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  EmbedBuilder,
+  ModalBuilder,
+  TextInputBuilder,
+  TextInputStyle,
+  UserSelectMenuBuilder,
+  StringSelectMenuBuilder,
+  Routes,
 } = require("discord.js");
 const { GeminiClient } = require("./gemini");
 const { requireEnv } = require("./env");
@@ -13,8 +23,23 @@ const { loadJSON, saveJSON } = require("./store");
 
 const BAN_THRESHOLD = 2;
 const STRIKES_FILE = "moderation-strikes.json";
+const STATE_FILE = "moderation-state.json";
 const QUARANTINE_CHANNEL_NAME = "quarantaine";
 const TEMP_VOICE_EMPTY_DELETE_DELAY_MS = 15_000;
+const PANEL_TITLE = "🛡️ Panneau modération";
+const PANEL_BAN_LIST_ID = "mod_panel_ban_list";
+const PANEL_UNBAN_ID = "mod_panel_unban";
+const PANEL_UNBAN_MODAL_ID = "mod_panel_unban_modal";
+const PANEL_UNBAN_INPUT_ID = "mod_panel_unban_input";
+const PANEL_LIFT_QUARANTINE_ID = "mod_panel_lift_quarantine";
+const TEMP_RENAME_ID = "mod_temp_rename";
+const TEMP_RENAME_MODAL_ID = "mod_temp_rename_modal";
+const TEMP_RENAME_INPUT_ID = "mod_temp_rename_input";
+const TEMP_KICK_ID = "mod_temp_kick";
+const TEMP_KICK_SELECT_ID = "mod_temp_kick_select";
+const TEMP_STATUS_ID = "mod_temp_status";
+const TEMP_STATUS_MODAL_ID = "mod_temp_status_modal";
+const TEMP_STATUS_INPUT_ID = "mod_temp_status_input";
 
 // Détection anti-scam/phishing par règles (pas par Gemini) : instantané,
 // gratuit, et fiable pour ce genre de pattern — contrairement au jugement
@@ -77,11 +102,25 @@ function startModerationBot() {
   // qu'un salon temporaire existe est un cas limite acceptable).
   const tempVoiceOwners = new Map();
 
+  // Optionnel — salon où poster le panneau de boutons (liste des bannis /
+  // débannir / lever quarantaine), en plus des commandes slash qui restent
+  // disponibles partout. Absent = pas de panneau posté, rien d'autre
+  // désactivé pour autant.
+  const panelChannelId = process.env.MOD_PANEL_CHANNEL_ID || null;
+
   /** @type {Map<string, number>} nombre d'avertissements par utilisateur */
   const strikesByUser = new Map(Object.entries(loadJSON(STRIKES_FILE, {})));
 
   function persistStrikes() {
     saveJSON(STRIKES_FILE, Object.fromEntries(strikesByUser));
+  }
+
+  // Retient l'ID du message panneau plutôt que de le rechercher parmi les
+  // derniers messages à chaque redémarrage (même pattern que les autres
+  // bots du projet).
+  const modState = loadJSON(STATE_FILE, { panelMessageId: null });
+  function persistModState() {
+    saveJSON(STATE_FILE, modState);
   }
 
   const client = new Client({
@@ -152,6 +191,138 @@ function startModerationBot() {
     });
   }
 
+  function hasPerm(interaction, perm) {
+    return Boolean(interaction.memberPermissions?.has(perm));
+  }
+
+  // Panneau de boutons pour le salon admin — alternative aux commandes
+  // slash, pas un remplacement : `/ban-liste`, `/deban` et
+  // `/quarantaine-lever` restent disponibles partout. Le menu "lever
+  // quarantaine" ne s'affiche que si MOD_QUARANTINE_ROLE_ID est configuré
+  // (sinon il n'y a rien à lever). La visibilité du salon lui-même
+  // (admins uniquement) est une permission Discord à poser toi-même, pas
+  // quelque chose que ce bot impose.
+  function buildModerationPanel() {
+    const embed = new EmbedBuilder()
+      .setColor(0xed4245)
+      .setTitle(PANEL_TITLE)
+      .setDescription(
+        "Actions rapides pour le staff — réservé aux admins (permission " +
+          "requise selon le bouton).\n\n" +
+          "📋 **Liste des bannis** — affiche les membres actuellement bannis.\n" +
+          "🔓 **Débannir** — ouvre une fenêtre pour entrer l'ID à débannir.\n" +
+          (quarantineRoleId
+            ? "🔓 **Lever une quarantaine** — choisis un membre dans le menu ci-dessous.\n\n"
+            : "\n") +
+          "Les commandes `/ban-liste`, `/deban` et `/quarantaine-lever` restent aussi disponibles."
+      );
+
+    const row1 = new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId(PANEL_BAN_LIST_ID)
+        .setLabel("Liste des bannis")
+        .setEmoji("📋")
+        .setStyle(ButtonStyle.Secondary),
+      new ButtonBuilder()
+        .setCustomId(PANEL_UNBAN_ID)
+        .setLabel("Débannir")
+        .setEmoji("🔓")
+        .setStyle(ButtonStyle.Danger)
+    );
+    const components = [row1];
+
+    if (quarantineRoleId) {
+      components.push(
+        new ActionRowBuilder().addComponents(
+          new UserSelectMenuBuilder()
+            .setCustomId(PANEL_LIFT_QUARANTINE_ID)
+            .setPlaceholder("Lever la quarantaine de...")
+        )
+      );
+    }
+
+    return { embeds: [embed], components };
+  }
+
+  async function ensurePanelPosted(channel) {
+    if (modState.panelMessageId) {
+      const existing = await channel.messages.fetch(modState.panelMessageId).catch(() => null);
+      if (existing) return;
+    }
+    const sent = await channel.send(buildModerationPanel()).catch((err) => {
+      console.error("[modération] Impossible de poster le panneau automatiquement :", err);
+      return null;
+    });
+    if (sent) {
+      modState.panelMessageId = sent.id;
+      persistModState();
+    }
+  }
+
+  // --- Logique partagée entre les commandes slash et les boutons/menu du
+  // panneau, pour ne jamais avoir deux implémentations qui divergent.
+
+  async function doBanList(interaction) {
+    await interaction.deferReply({ ephemeral: true });
+    const bans = await interaction.guild.bans.fetch().catch(() => null);
+    if (!bans || bans.size === 0) {
+      await interaction.editReply("Aucun membre banni actuellement.");
+      return;
+    }
+    const shown = [...bans.values()].slice(0, 25);
+    const lines = shown.map(
+      (b) => `${b.user.tag ?? b.user.username} (\`${b.user.id}\`)${b.reason ? ` — ${b.reason}` : ""}`
+    );
+    const extra = bans.size > shown.length ? `\n... et ${bans.size - shown.length} de plus.` : "";
+    await interaction.editReply(`**${bans.size} membre(s) banni(s) :**\n${lines.join("\n")}${extra}`);
+  }
+
+  async function doDeban(interaction, id) {
+    await interaction.deferReply({ ephemeral: true });
+    const unbannedUser = await interaction.guild.bans
+      .remove(id, `Débanni par ${interaction.user.tag ?? interaction.user.username}`)
+      .catch(() => null);
+    if (!unbannedUser) {
+      await interaction.editReply(
+        "Échec — vérifie l'ID (copie-le depuis la liste des bannis), cette personne n'est peut-être pas bannie."
+      );
+      return;
+    }
+
+    // Reset le compteur d'avertissements : sinon la moindre nouvelle
+    // infraction re-déclencherait un ban immédiat (seuil déjà atteint).
+    strikesByUser.delete(id);
+    persistStrikes();
+
+    await interaction.editReply(`✅ ${unbannedUser.tag ?? unbannedUser.username} débanni, compteur d'avertissements réinitialisé.`);
+  }
+
+  async function doLiftQuarantine(interaction, targetUser) {
+    if (!quarantineRoleId) {
+      await interaction.reply({
+        content: "Le rôle quarantaine n'est pas configuré (variable MOD_QUARANTINE_ROLE_ID absente).",
+        ephemeral: true,
+      });
+      return;
+    }
+
+    const member = await interaction.guild.members.fetch(targetUser.id).catch(() => null);
+    if (!member) {
+      await interaction.reply({ content: "Ce membre est introuvable sur le serveur.", ephemeral: true });
+      return;
+    }
+
+    await member.roles.remove(quarantineRoleId).catch(() => {});
+    if (memberRoleId) {
+      await member.roles.add(memberRoleId).catch(() => {});
+    }
+    await member
+      .send(`✅ Ta quarantaine sur **${interaction.guild.name}** a été levée par le staff, bienvenue à nouveau !`)
+      .catch(() => {});
+
+    await interaction.reply(`✅ Quarantaine levée pour ${targetUser.tag ?? targetUser.username}.`);
+  }
+
   client.once("clientReady", async () => {
     console.log(`[modération] Connecté en tant que ${client.user.tag}`);
 
@@ -187,6 +358,17 @@ function startModerationBot() {
     const guild = client.guilds.cache.first();
     if (guild && quarantineRoleId) {
       quarantineChannel = await ensureQuarantineChannel(guild);
+    }
+
+    if (panelChannelId) {
+      const panelChannel =
+        client.channels.cache.get(panelChannelId) ??
+        (await client.channels.fetch(panelChannelId).catch(() => null));
+      if (panelChannel) {
+        await ensurePanelPosted(panelChannel);
+      } else {
+        console.error(`[modération] Salon MOD_PANEL_CHANNEL_ID (${panelChannelId}) introuvable.`);
+      }
     }
   });
 
@@ -236,12 +418,35 @@ function startModerationBot() {
     return { strikes, banned, threshold: BAN_THRESHOLD, dmSent };
   }
 
+  function isTempVoiceOwner(interaction) {
+    return tempVoiceOwners.get(interaction.channelId) === interaction.user.id;
+  }
+
+  // Panneau posté dans le chat du salon vocal temporaire lui-même (les
+  // salons vocaux ont leur propre chat texte intégré) — alternative
+  // guidée aux permissions natives (que le créateur garde aussi, en plus).
+  function buildTempVoicePanel(ownerId) {
+    const embed = new EmbedBuilder()
+      .setColor(0x5865f2)
+      .setDescription(`Salon géré par <@${ownerId}> — seul·e cette personne peut utiliser les boutons ci-dessous.`);
+    const row = new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId(TEMP_RENAME_ID).setLabel("Renommer").setEmoji("✏️").setStyle(ButtonStyle.Secondary),
+      new ButtonBuilder().setCustomId(TEMP_KICK_ID).setLabel("Kick").setEmoji("👋").setStyle(ButtonStyle.Danger),
+      new ButtonBuilder().setCustomId(TEMP_STATUS_ID).setLabel("Statut du salon").setEmoji("💬").setStyle(ButtonStyle.Secondary)
+    );
+    return { embeds: [embed], components: [row] };
+  }
+
   // Hub "créer un salon vocal" : rejoindre MOD_VOICE_HUB_CHANNEL_ID crée un
   // salon personnel ("🔊 Vocal de <pseudo>") dans la même catégorie et y
   // déplace la personne. Son créateur reçoit, sur CE salon précis et lui
-  // seul, les permissions natives Discord Gérer les salons (renommer) et
-  // Déplacer des membres (déconnecter/kick) — pas de commande à taper,
-  // Discord gère déjà ça nativement une fois la permission posée.
+  // seul, les permissions natives Discord Gérer les salons (renommer),
+  // Déplacer des membres (déconnecter/kick) et Définir le statut du salon
+  // — `@everyone` se voit refuser cette dernière explicitement, sinon
+  // n'importe qui connecté au salon pourrait changer son statut via le
+  // menu natif Discord, pas seulement son créateur. Un panneau de boutons
+  // est en plus posté dans le chat du salon pour guider le créateur sans
+  // qu'il ait besoin de connaître les menus natifs.
   client.on("voiceStateUpdate", async (oldState, newState) => {
     if (!voiceHubChannelId) return;
 
@@ -256,9 +461,14 @@ function startModerationBot() {
           type: ChannelType.GuildVoice,
           parent: hubChannel.parentId,
           permissionOverwrites: [
+            { id: hubChannel.guild.roles.everyone.id, deny: [PermissionFlagsBits.SetVoiceChannelStatus] },
             {
               id: member.id,
-              allow: [PermissionFlagsBits.ManageChannels, PermissionFlagsBits.MoveMembers],
+              allow: [
+                PermissionFlagsBits.ManageChannels,
+                PermissionFlagsBits.MoveMembers,
+                PermissionFlagsBits.SetVoiceChannelStatus,
+              ],
             },
           ],
         })
@@ -271,6 +481,9 @@ function startModerationBot() {
       tempVoiceOwners.set(created.id, member.id);
       await member.voice.setChannel(created).catch((err) => {
         console.error("[modération] Échec déplacement vers le salon vocal créé :", err);
+      });
+      await created.send(buildTempVoicePanel(member.id)).catch((err) => {
+        console.error("[modération] Échec envoi du panneau du salon vocal temporaire :", err);
       });
       return;
     }
@@ -378,92 +591,196 @@ function startModerationBot() {
   });
 
   client.on("interactionCreate", async (interaction) => {
-    if (!interaction.isChatInputCommand()) return;
-    if (!["ban-liste", "deban", "quarantaine-lever"].includes(interaction.commandName)) return;
-
     try {
-      if (interaction.commandName === "quarantaine-lever") {
-        if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageRoles)) {
-          await interaction.reply({
-            content: "Il te faut la permission Gérer les rôles pour faire ça.",
-            ephemeral: true,
-          });
+      // --- Boutons/modales/menu du salon vocal temporaire (créateur uniquement) ---
+      if (interaction.isButton() && interaction.customId === TEMP_RENAME_ID) {
+        if (!isTempVoiceOwner(interaction)) {
+          await interaction.reply({ content: "Seul·e le créateur de ce salon peut faire ça.", ephemeral: true });
           return;
         }
-        if (!quarantineRoleId) {
-          await interaction.reply({
-            content: "Le rôle quarantaine n'est pas configuré (variable MOD_QUARANTINE_ROLE_ID absente).",
-            ephemeral: true,
-          });
-          return;
-        }
-
-        const target = interaction.options.getUser("joueur", true);
-        const member = await interaction.guild.members.fetch(target.id).catch(() => null);
-        if (!member) {
-          await interaction.reply({ content: "Ce membre est introuvable sur le serveur.", ephemeral: true });
-          return;
-        }
-
-        await member.roles.remove(quarantineRoleId).catch(() => {});
-        if (memberRoleId) {
-          await member.roles.add(memberRoleId).catch(() => {});
-        }
-        await member
-          .send(`✅ Ta quarantaine sur **${interaction.guild.name}** a été levée par le staff, bienvenue à nouveau !`)
-          .catch(() => {});
-
-        await interaction.reply(`✅ Quarantaine levée pour ${target.tag ?? target.username}.`);
+        const modal = new ModalBuilder()
+          .setCustomId(TEMP_RENAME_MODAL_ID)
+          .setTitle("Renommer le salon")
+          .addComponents(
+            new ActionRowBuilder().addComponents(
+              new TextInputBuilder()
+                .setCustomId(TEMP_RENAME_INPUT_ID)
+                .setLabel("Nouveau nom")
+                .setStyle(TextInputStyle.Short)
+                .setMaxLength(100)
+                .setRequired(true)
+            )
+          );
+        await interaction.showModal(modal);
         return;
       }
 
-      if (!interaction.memberPermissions?.has(PermissionFlagsBits.BanMembers)) {
+      if (interaction.isModalSubmit() && interaction.customId === TEMP_RENAME_MODAL_ID) {
+        if (!isTempVoiceOwner(interaction)) {
+          await interaction.reply({ content: "Seul·e le créateur de ce salon peut faire ça.", ephemeral: true });
+          return;
+        }
+        const newName = interaction.fields.getTextInputValue(TEMP_RENAME_INPUT_ID).trim().slice(0, 100);
+        await interaction.channel.setName(newName).catch((err) => {
+          console.error("[modération] Échec renommage salon vocal temporaire :", err);
+        });
+        await interaction.reply({ content: `✅ Salon renommé en **${newName}**.`, ephemeral: true });
+        return;
+      }
+
+      if (interaction.isButton() && interaction.customId === TEMP_KICK_ID) {
+        if (!isTempVoiceOwner(interaction)) {
+          await interaction.reply({ content: "Seul·e le créateur de ce salon peut faire ça.", ephemeral: true });
+          return;
+        }
+        const others = interaction.channel.members.filter((m) => m.id !== interaction.user.id);
+        if (others.size === 0) {
+          await interaction.reply({ content: "Personne d'autre dans ce salon pour l'instant.", ephemeral: true });
+          return;
+        }
+        const select = new StringSelectMenuBuilder()
+          .setCustomId(TEMP_KICK_SELECT_ID)
+          .setPlaceholder("Qui déconnecter ?")
+          .addOptions([...others.values()].slice(0, 25).map((m) => ({ label: m.displayName, value: m.id })));
+        await interaction.reply({ components: [new ActionRowBuilder().addComponents(select)], ephemeral: true });
+        return;
+      }
+
+      if (interaction.isStringSelectMenu() && interaction.customId === TEMP_KICK_SELECT_ID) {
+        if (!isTempVoiceOwner(interaction)) {
+          await interaction.reply({ content: "Seul·e le créateur de ce salon peut faire ça.", ephemeral: true });
+          return;
+        }
+        const target = await interaction.guild.members.fetch(interaction.values[0]).catch(() => null);
+        if (!target || target.voice.channelId !== interaction.channelId) {
+          await interaction.update({ content: "Cette personne n'est plus dans le salon.", components: [] });
+          return;
+        }
+        await target.voice.disconnect().catch((err) => {
+          console.error("[modération] Échec déconnexion (kick salon vocal) :", err);
+        });
+        await interaction.update({ content: `✅ ${target.displayName} a été déconnecté·e.`, components: [] });
+        return;
+      }
+
+      if (interaction.isButton() && interaction.customId === TEMP_STATUS_ID) {
+        if (!isTempVoiceOwner(interaction)) {
+          await interaction.reply({ content: "Seul·e le créateur de ce salon peut faire ça.", ephemeral: true });
+          return;
+        }
+        const modal = new ModalBuilder()
+          .setCustomId(TEMP_STATUS_MODAL_ID)
+          .setTitle("Statut du salon")
+          .addComponents(
+            new ActionRowBuilder().addComponents(
+              new TextInputBuilder()
+                .setCustomId(TEMP_STATUS_INPUT_ID)
+                .setLabel("Statut (laisse vide pour l'effacer)")
+                .setStyle(TextInputStyle.Short)
+                .setMaxLength(500)
+                .setRequired(false)
+            )
+          );
+        await interaction.showModal(modal);
+        return;
+      }
+
+      if (interaction.isModalSubmit() && interaction.customId === TEMP_STATUS_MODAL_ID) {
+        if (!isTempVoiceOwner(interaction)) {
+          await interaction.reply({ content: "Seul·e le créateur de ce salon peut faire ça.", ephemeral: true });
+          return;
+        }
+        const status = interaction.fields.getTextInputValue(TEMP_STATUS_INPUT_ID).trim();
+        await client.rest
+          .put(Routes.channelVoiceStatus(interaction.channelId), { body: { status: status || null } })
+          .catch((err) => {
+            console.error("[modération] Échec mise à jour du statut du salon vocal :", err);
+          });
         await interaction.reply({
-          content: "Il te faut la permission Bannir des membres pour faire ça.",
+          content: status ? `✅ Statut mis à jour : *${status}*` : "✅ Statut effacé.",
           ephemeral: true,
         });
         return;
       }
 
-      if (interaction.commandName === "ban-liste") {
-        await interaction.deferReply({ ephemeral: true });
-        const bans = await interaction.guild.bans.fetch().catch(() => null);
-        if (!bans || bans.size === 0) {
-          await interaction.editReply("Aucun membre banni actuellement.");
+      // --- Boutons/menu du panneau admin ---
+      if (interaction.isButton() && interaction.customId === PANEL_BAN_LIST_ID) {
+        if (!hasPerm(interaction, PermissionFlagsBits.BanMembers)) {
+          await interaction.reply({ content: "Il te faut la permission Bannir des membres pour faire ça.", ephemeral: true });
           return;
         }
-        const shown = [...bans.values()].slice(0, 25);
-        const lines = shown.map(
-          (b) => `${b.user.tag ?? b.user.username} (\`${b.user.id}\`)${b.reason ? ` — ${b.reason}` : ""}`
-        );
-        const extra = bans.size > shown.length ? `\n... et ${bans.size - shown.length} de plus.` : "";
-        await interaction.editReply(`**${bans.size} membre(s) banni(s) :**\n${lines.join("\n")}${extra}`);
+        await doBanList(interaction);
+        return;
+      }
+
+      if (interaction.isButton() && interaction.customId === PANEL_UNBAN_ID) {
+        if (!hasPerm(interaction, PermissionFlagsBits.BanMembers)) {
+          await interaction.reply({ content: "Il te faut la permission Bannir des membres pour faire ça.", ephemeral: true });
+          return;
+        }
+        const modal = new ModalBuilder()
+          .setCustomId(PANEL_UNBAN_MODAL_ID)
+          .setTitle("Débannir un membre")
+          .addComponents(
+            new ActionRowBuilder().addComponents(
+              new TextInputBuilder()
+                .setCustomId(PANEL_UNBAN_INPUT_ID)
+                .setLabel("ID Discord à débannir (copie-le depuis la liste)")
+                .setStyle(TextInputStyle.Short)
+                .setRequired(true)
+            )
+          );
+        await interaction.showModal(modal);
+        return;
+      }
+
+      if (interaction.isModalSubmit() && interaction.customId === PANEL_UNBAN_MODAL_ID) {
+        if (!hasPerm(interaction, PermissionFlagsBits.BanMembers)) {
+          await interaction.reply({ content: "Il te faut la permission Bannir des membres pour faire ça.", ephemeral: true });
+          return;
+        }
+        const id = interaction.fields.getTextInputValue(PANEL_UNBAN_INPUT_ID).trim();
+        await doDeban(interaction, id);
+        return;
+      }
+
+      if (interaction.isUserSelectMenu() && interaction.customId === PANEL_LIFT_QUARANTINE_ID) {
+        if (!hasPerm(interaction, PermissionFlagsBits.ManageRoles)) {
+          await interaction.reply({ content: "Il te faut la permission Gérer les rôles pour faire ça.", ephemeral: true });
+          return;
+        }
+        await doLiftQuarantine(interaction, interaction.users.first());
+        return;
+      }
+
+      // --- Commandes slash ---
+      if (!interaction.isChatInputCommand()) return;
+      if (!["ban-liste", "deban", "quarantaine-lever"].includes(interaction.commandName)) return;
+
+      if (interaction.commandName === "quarantaine-lever") {
+        if (!hasPerm(interaction, PermissionFlagsBits.ManageRoles)) {
+          await interaction.reply({ content: "Il te faut la permission Gérer les rôles pour faire ça.", ephemeral: true });
+          return;
+        }
+        await doLiftQuarantine(interaction, interaction.options.getUser("joueur", true));
+        return;
+      }
+
+      if (!hasPerm(interaction, PermissionFlagsBits.BanMembers)) {
+        await interaction.reply({ content: "Il te faut la permission Bannir des membres pour faire ça.", ephemeral: true });
+        return;
+      }
+
+      if (interaction.commandName === "ban-liste") {
+        await doBanList(interaction);
         return;
       }
 
       if (interaction.commandName === "deban") {
-        const id = interaction.options.getString("id", true).trim();
-        await interaction.deferReply({ ephemeral: true });
-
-        const unbannedUser = await interaction.guild.bans
-          .remove(id, `Débanni par ${interaction.user.tag ?? interaction.user.username}`)
-          .catch(() => null);
-        if (!unbannedUser) {
-          await interaction.editReply(
-            "Échec — vérifie l'ID (copie-le depuis `/ban-liste`), cette personne n'est peut-être pas bannie."
-          );
-          return;
-        }
-
-        // Reset le compteur d'avertissements : sinon la moindre nouvelle
-        // infraction re-déclencherait un ban immédiat (seuil déjà atteint).
-        strikesByUser.delete(id);
-        persistStrikes();
-
-        await interaction.editReply(`✅ ${unbannedUser.tag ?? unbannedUser.username} débanni, compteur d'avertissements réinitialisé.`);
+        await doDeban(interaction, interaction.options.getString("id", true).trim());
       }
     } catch (err) {
-      console.error("[modération] Erreur commande :", err);
+      console.error("[modération] Erreur interaction :", err);
       const payload = { content: "Une erreur est survenue.", ephemeral: true };
       if (interaction.deferred || interaction.replied) {
         await interaction.editReply(payload).catch(() => {});
