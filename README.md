@@ -26,7 +26,15 @@ développeurs :
   générés par l'IA) ; à la 2ᵉ infraction, bannissement automatique.
   `/ban-liste` affiche les membres actuellement bannis, `/deban <id>` en
   débannit un et réinitialise son compteur d'avertissements (permission
-  **Bannir des membres** requise pour les deux).
+  **Bannir des membres** requise pour les deux). Si `MOD_VOICE_HUB_CHANNEL_ID`
+  est configuré, ce même bot gère aussi un salon vocal "hub" : le rejoindre
+  crée un salon personnel (`🔊 Vocal de <pseudo>`) dans la même catégorie et
+  y déplace la personne — le plus récemment créé toujours en bas de la
+  catégorie (comportement par défaut de Discord), le plus vieux en haut.
+  Son créateur reçoit, sur ce salon précis et lui seul, les permissions
+  natives **Gérer les salons** (renommer) et **Déplacer des membres**
+  (déconnecter/kick) — aucune commande à taper, les menus Discord habituels
+  suffisent. Supprimé automatiquement ~15s après être redevenu vide.
 - **`tickets-bot.js`** — commande `/ticket-panel` qui poste un bouton
   « Ouvrir un ticket ». Au clic, la personne reçoit un MP pour choisir entre
   **parler à l'IA** (salon texte créé immédiatement, Gemini aide sur le
@@ -187,6 +195,7 @@ imposer à ta place :
 | `CHANNEL_ID`                 | oui    | Chat       | Salon où discuter                                     |
 | `MOD_DISCORD_TOKEN`          | oui    | Modération | Token du bot                                          |
 | `MOD_QUARANTINE_ROLE_ID`     | non    | Modération | Rôle quarantaine — si absent, ban direct sur scam/phishing |
+| `MOD_VOICE_HUB_CHANNEL_ID`   | non    | Modération | Salon vocal "hub" — le rejoindre crée un salon vocal personnel |
 | `TICKETS_DISCORD_TOKEN`      | oui    | Tickets    | Token du bot                                          |
 | `TICKETS_STAFF_ROLE_ID`      | oui    | Tickets ; optionnel pour Chat | Rôle qui a accès aux tickets — si défini, donne aussi au staff accès aux fils IA privés (Chat) |
 | `TICKETS_REQUESTER_ROLE_ID`  | oui    | Tickets    | Rôle attribué pendant qu'un ticket est ouvert          |
@@ -346,7 +355,26 @@ lien de ce genre vient presque toujours d'un compte compromis.
 enrichir dans `moderation-bot.js` (`PHISHING_PATTERNS`) si de nouveaux
 patterns apparaissent sur le serveur.
 
-⚠️ **Vocal non couvert** : la modération ne s'applique qu'au texte. Un bot
+**Créer un salon vocal** : crée toi-même un salon vocal "hub" (par ex.
+`➕ Créer un salon vocal`, visible par `@everyone`, dans la catégorie de ton
+choix) et colle son ID dans `MOD_VOICE_HUB_CHANNEL_ID`. Dès qu'une personne
+le rejoint, le bot crée un salon personnel (`🔊 Vocal de <pseudo>`) dans la
+**même catégorie** et l'y déplace immédiatement — le hub lui-même reste
+disponible pour la prochaine personne. Le nouveau salon apparaît toujours
+en bas de la catégorie (comportement par défaut de Discord à la création),
+donc les plus anciens restent au-dessus. Sur ce salon précis, et lui seul,
+le créateur reçoit les permissions **Gérer les salons** (renommer via le
+menu ⚙️ du salon, comme pour n'importe quel salon) et **Déplacer des
+membres** (clic droit sur quelqu'un dans le salon → Déconnecter) — aucune
+commande à taper, ce sont les menus natifs Discord. Le salon se supprime
+automatiquement ~15s après être redevenu vide (y compris si le créateur
+part en laissant d'autres personnes dedans — il reste juste vide une fois
+qu'elles partent aussi). État des propriétaires gardé en mémoire
+uniquement (pas persisté) : un redémarrage du bot pendant qu'un salon
+temporaire existe le laisse orphelin (plus de suppression automatique pour
+celui-là), cas limite acceptable pour des salons éphémères.
+
+⚠️ **Vocal non couvert** : la modération de ton ne s'applique qu'au texte. Un bot
 ne peut être que dans un seul salon vocal à la fois par serveur, et
 transcrire/écouter la voix des membres pose un vrai problème de
 consentement (lois sur l'enregistrement, politique de Discord,

@@ -14,6 +14,7 @@ const { loadJSON, saveJSON } = require("./store");
 const BAN_THRESHOLD = 2;
 const STRIKES_FILE = "moderation-strikes.json";
 const QUARANTINE_CHANNEL_NAME = "quarantaine";
+const TEMP_VOICE_EMPTY_DELETE_DELAY_MS = 15_000;
 
 // Détection anti-scam/phishing par règles (pas par Gemini) : instantané,
 // gratuit, et fiable pour ce genre de pattern — contrairement au jugement
@@ -67,6 +68,15 @@ function startModerationBot() {
   const quarantineStaffRoleId = process.env.TICKETS_STAFF_ROLE_ID || null;
   let quarantineChannel = null;
 
+  // Optionnel — salon vocal "hub" : le rejoindre crée un salon vocal
+  // personnel dans la même catégorie et y déplace la personne. Absent =
+  // fonctionnalité inactive, pas d'impact sur le reste du bot.
+  const voiceHubChannelId = process.env.MOD_VOICE_HUB_CHANNEL_ID || null;
+  // channelId -> userId, en mémoire seulement : ces salons sont éphémères,
+  // pas besoin de survivre à un redémarrage (un redémarrage pile pendant
+  // qu'un salon temporaire existe est un cas limite acceptable).
+  const tempVoiceOwners = new Map();
+
   /** @type {Map<string, number>} nombre d'avertissements par utilisateur */
   const strikesByUser = new Map(Object.entries(loadJSON(STRIKES_FILE, {})));
 
@@ -79,8 +89,29 @@ function startModerationBot() {
       GatewayIntentBits.Guilds,
       GatewayIntentBits.GuildMessages,
       GatewayIntentBits.MessageContent,
+      GatewayIntentBits.GuildVoiceStates,
     ],
   });
+
+  // Supprime un salon vocal temporaire ~15s après qu'il soit redevenu vide
+  // — relit l'état en direct au moment où le délai expire (pas l'état figé
+  // au moment de l'appel), pour ne pas supprimer un salon que quelqu'un a
+  // rejoint entre-temps.
+  function scheduleTempVoiceCleanup(channel) {
+    setTimeout(async () => {
+      const fresh = await channel.guild.channels.fetch(channel.id).catch(() => null);
+      if (!fresh) {
+        tempVoiceOwners.delete(channel.id);
+        return;
+      }
+      if (fresh.members.size === 0) {
+        tempVoiceOwners.delete(fresh.id);
+        await fresh.delete().catch((err) => {
+          console.error("[modération] Échec suppression salon vocal temporaire :", err);
+        });
+      }
+    }, TEMP_VOICE_EMPTY_DELETE_DELAY_MS);
+  }
 
   // Salon où les personnes en quarantaine peuvent plaider leur cas — créé
   // une fois si besoin, permissions refusées à tout le monde sauf le rôle
@@ -204,6 +235,54 @@ function startModerationBot() {
 
     return { strikes, banned, threshold: BAN_THRESHOLD, dmSent };
   }
+
+  // Hub "créer un salon vocal" : rejoindre MOD_VOICE_HUB_CHANNEL_ID crée un
+  // salon personnel ("🔊 Vocal de <pseudo>") dans la même catégorie et y
+  // déplace la personne. Son créateur reçoit, sur CE salon précis et lui
+  // seul, les permissions natives Discord Gérer les salons (renommer) et
+  // Déplacer des membres (déconnecter/kick) — pas de commande à taper,
+  // Discord gère déjà ça nativement une fois la permission posée.
+  client.on("voiceStateUpdate", async (oldState, newState) => {
+    if (!voiceHubChannelId) return;
+
+    if (newState.channelId === voiceHubChannelId && oldState.channelId !== voiceHubChannelId) {
+      const hubChannel = newState.channel;
+      const member = newState.member;
+      if (!hubChannel || !member) return;
+
+      const created = await hubChannel.guild.channels
+        .create({
+          name: `🔊 Vocal de ${member.displayName}`.slice(0, 100),
+          type: ChannelType.GuildVoice,
+          parent: hubChannel.parentId,
+          permissionOverwrites: [
+            {
+              id: member.id,
+              allow: [PermissionFlagsBits.ManageChannels, PermissionFlagsBits.MoveMembers],
+            },
+          ],
+        })
+        .catch((err) => {
+          console.error("[modération] Échec création du salon vocal temporaire :", err);
+          return null;
+        });
+      if (!created) return;
+
+      tempVoiceOwners.set(created.id, member.id);
+      await member.voice.setChannel(created).catch((err) => {
+        console.error("[modération] Échec déplacement vers le salon vocal créé :", err);
+      });
+      return;
+    }
+
+    // Quelqu'un quitte un salon vocal temporaire (ou le serveur vocal
+    // entièrement) : si ça le laisse vide, programme sa suppression.
+    if (oldState.channelId && oldState.channelId !== newState.channelId && tempVoiceOwners.has(oldState.channelId)) {
+      const leftChannel =
+        oldState.channel ?? (await oldState.guild.channels.fetch(oldState.channelId).catch(() => null));
+      if (leftChannel) scheduleTempVoiceCleanup(leftChannel);
+    }
+  });
 
   client.on("messageCreate", async (message) => {
     if (message.author.bot) return;
