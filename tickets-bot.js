@@ -332,8 +332,7 @@ function startTicketsBot(modBot) {
     if (panelChannel) {
       await ensurePanelPosted(panelChannel);
       // Donne au staff l'accès à tous les fils de ce salon (y compris
-      // privés) sans avoir à être ajouté individuellement à chacun — même
-      // pattern que chat-bot.js pour ses fils privés.
+      // privés) sans avoir à être ajouté individuellement à chacun.
       await panelChannel.permissionOverwrites.edit(staffRoleId, { ManageThreads: true }).catch((err) => {
         console.error("[tickets] Échec attribution accès staff aux fils (permission Gérer les rôles manquante ?) :", err.message);
       });

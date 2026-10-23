@@ -1,22 +1,13 @@
 # botdevdc
 
-Cinq bots Discord en Node.js (discord.js), lancés dans le **même process**
+Quatre bots Discord en Node.js (discord.js), lancés dans le **même process**
 (un seul déploiement bot-hosting.net), pour une communauté de
 développeurs. **Seulement deux applications Discord** (deux tokens) : le
-bot **Bienvenue** a la sienne, et **Modération, Tickets, Chat et
-Anti-raid tournent tous sur le même compte Discord** (même `Client`) —
-`tickets-bot.js`/`chat-bot.js`/`antiraid-bot.js` s'attachent au `Client`
+bot **Bienvenue** a la sienne, et **Modération, Tickets et Anti-raid
+tournent tous sur le même compte Discord** (même `Client`) —
+`tickets-bot.js`/`antiraid-bot.js` s'attachent au `Client`
 créé par `moderation-bot.js` au lieu d'ouvrir chacun leur propre connexion :
 
-- **`chat-bot.js`** — discute naturellement dans un salon dédié et en DM,
-  via l'IA de Google (Gemini), avec mémoire de conversation (isolée par
-  personne dans le salon partagé). Bouton « Commencer une discussion
-  privée » qui ouvre un **fil privé** dédié — invisible aux autres sauf
-  invitation explicite (bouton natif Discord « Ajouter des membres » du
-  fil) — avec 4 contrôles pour son propriétaire : supprimer, réinitialiser
-  la mémoire IA, changer de conversation (archive + nouveau fil), ou
-  enregistrer un export texte (10 Ko max, épinglé dans le fil). Partage le
-  `Client` du bot modération — pas d'application Discord séparée.
 - **`moderation-bot.js`** — modère automatiquement tout le serveur. Détection
   anti-scam/phishing par motifs (faux liens Nitro/Discord/Steam) **toujours
   active, même sans `GEMINI_API_KEY`** : si `MOD_QUARANTINE_ROLE_ID` est
@@ -109,34 +100,32 @@ créé par `moderation-bot.js` au lieu d'ouvrir chacun leur propre connexion :
   que possible dans la limite que Discord impose (2 renommages par salon
   par 10 min max). Nécessite l'intent Presence Intent en plus.
 
-Les bots IA (chat, modération, anti-raid, tickets) partagent le même code
+Les bots IA (modération, anti-raid, tickets) partagent le même code
 Gemini (`gemini.js`) et la même clé API. Tous les bots partagent la lecture
 des variables d'environnement (`env.js`).
 
-**Persistance** : les avertissements de modération, les tickets ouverts, la
-mémoire de conversation du chat et les arrivées déjà annoncées sont
-sauvegardés sur disque (`data/*.json` via `store.js`, écriture atomique) et
-survivent à un redémarrage du bot.
+**Persistance** : les avertissements de modération, les tickets ouverts et
+les arrivées déjà annoncées sont sauvegardés sur disque (`data/*.json` via
+`store.js`, écriture atomique) et survivent à un redémarrage du bot.
 ⚠️ Ça implique un changement important dans la façon de mettre à jour le
 bot — voir la section déploiement plus bas.
 
 ## Prérequis
 
-- **Seulement 2 applications Discord** pour les 5 bots, créées sur le
+- **Seulement 2 applications Discord** pour les 4 bots, créées sur le
   [Discord Developer Portal](https://discord.com/developers/applications) :
-  une pour **Bienvenue**, une pour **Modération** — Tickets, Chat et
-  Anti-raid n'ont pas d'application à eux, ils s'attachent tous les trois
-  au `Client` déjà créé par `moderation-bot.js` (pas de connexion ni de
-  token séparés).
+  une pour **Bienvenue**, une pour **Modération** — Tickets et Anti-raid
+  n'ont pas d'application à eux, ils s'attachent tous les deux au `Client`
+  déjà créé par `moderation-bot.js` (pas de connexion ni de token séparés).
 - Une clé API Google AI (Gemini) sur [Google AI Studio](https://aistudio.google.com/apikey)
-  (partagée par les bots chat, modération, tickets et anti-raid — optionnelle
+  (partagée par les bots modération, tickets et anti-raid — optionnelle
   pour modération, voir plus bas).
 
 ### Configuration de chaque bot dans le Developer Portal
 
 | Application Discord | Intents privilégiés à activer | Permissions à l'invitation |
 |---|---|---|
-| **Modération** (fait tourner Modération + Tickets + Chat + Anti-raid) | Message Content Intent, Server Members Intent, Presence Intent | **Administrator** |
+| **Modération** (fait tourner Modération + Tickets + Anti-raid) | Message Content Intent, Server Members Intent, Presence Intent | **Administrator** |
 | **Bienvenue** | Server Members Intent | View Channels, Send Messages, Embed Links, Read Message History, Manage Roles |
 
 ⚠️ **L'application Modération a `Administrator`, pas une liste de
@@ -144,10 +133,10 @@ permissions précises** — volontaire : modération et anti-raid (qui
 tournent dessus) doivent voir/agir sur **tous** les salons, y compris les
 salons privés (tickets, fils...). `Administrator` fait ignorer à Discord
 toutes les restrictions de salon pour ce rôle, et couvre aussi largement
-tout ce dont tickets/chat ont besoin (Embed Links, Create Private
-Threads, Manage Threads, Manage Channels, Manage Roles...) — pas besoin
-de cocher une liste détaillée, ni de réinviter cette application quand
-une fonctionnalité en ajoute une nouvelle (contrairement à Bienvenue).
+tout ce dont tickets a besoin (Embed Links, Create Private Threads,
+Manage Threads, Manage Channels, Manage Roles...) — pas besoin de cocher
+une liste détaillée, ni de réinviter cette application quand une
+fonctionnalité en ajoute une nouvelle (contrairement à Bienvenue).
 
 Active ses 3 intents privilégiés (Message Content, Server Members,
 Presence) dans l'onglet **Bot** de cette application — Presence est
@@ -184,9 +173,9 @@ le rôle du bot directement sur ce salon (icône ⚙️ → Permissions), les
 réglages de salon passent toujours avant ceux du rôle (ça ne s'applique
 pas à l'application Modération, `Administrator` ignore ces restrictions).
 
-`CHANNEL_ID` (chat) et `WELCOME_CHANNEL_ID` s'obtiennent par clic droit
-sur le salon → Copier l'identifiant (Mode développeur requis : Discord →
-Réglages → Avancés → Mode développeur). Même méthode pour les IDs de rôle
+`WELCOME_CHANNEL_ID` s'obtient par clic droit sur le salon → Copier
+l'identifiant (Mode développeur requis : Discord → Réglages → Avancés →
+Mode développeur). Même méthode pour les IDs de rôle
 (`TICKETS_STAFF_ROLE_ID`, `WELCOME_VERIFIED_ROLE_ID`) — crée d'abord ces
 rôles dans Paramètres du serveur → Rôles s'ils n'existent pas encore (ex:
 "Staff", "Membre").
@@ -209,15 +198,14 @@ imposer à ta place :
 
 | Variable                    | Requis | Bot        | Description                                       |
 |------------------------------|--------|------------|-----------------------------------------------------|
-| `MOD_DISCORD_TOKEN`          | oui    | Modération (+ Tickets, Chat, Anti-raid) | Token de l'unique application partagée |
+| `MOD_DISCORD_TOKEN`          | oui    | Modération (+ Tickets, Anti-raid) | Token de l'unique application partagée |
 | `MOD_QUARANTINE_ROLE_ID`     | non    | Modération | Rôle quarantaine — si absent, ban direct sur scam/phishing |
 | `MOD_VOICE_HUB_CHANNEL_ID`   | non    | Modération | Salon vocal "hub" — le rejoindre crée un salon vocal personnel |
 | `MOD_PANEL_CHANNEL_ID`       | non    | Modération | Salon admin où poster le panneau de boutons (bannir/liste bannis/débannir/quarantaine) |
-| `TICKETS_STAFF_ROLE_ID`      | oui    | Tickets ; optionnel pour Chat | Pingé pour les rendez-vous, accès aux fils/salons créés — si défini, donne aussi au staff accès aux fils IA privés (Chat) |
+| `TICKETS_STAFF_ROLE_ID`      | oui    | Tickets    | Pingé pour les rendez-vous, accès aux fils/salons créés |
 | `TICKETS_PANEL_CHANNEL_ID`   | oui    | Tickets    | Salon "Prendre un ticket" — les fils de ticket y sont créés |
 | `TICKETS_STAFF_CHANNEL_ID`   | oui    | Tickets    | File d'attente + planification des rendez-vous (menus) |
 | `TICKETS_CATEGORY_ID`        | non    | Tickets    | Catégorie où créer les salons de rendez-vous (vocal/texte) |
-| `CHANNEL_ID`                 | oui    | Chat       | Salon où discuter (en plus des DM)                    |
 | `WELCOME_DISCORD_TOKEN`      | oui    | Bienvenue  | Token du bot                                          |
 | `WELCOME_CHANNEL_ID`         | oui    | Bienvenue  | Salon où poster les règles + le bouton                |
 | `WELCOME_ARRIVAL_CHANNEL_ID` | oui    | Bienvenue  | Salon où annoncer chaque nouvelle arrivée              |
@@ -228,23 +216,23 @@ imposer à ta place :
 | `ANTIRAID_WINDOW_MS`         | non    | Anti-raid  | Fenêtre de détection en ms (défaut 10000)              |
 | `ANTIRAID_ALLOWED_BOT_IDS`   | non    | Anti-raid  | IDs des bots autorisés, séparés par virgules — vide = protection inactive |
 | `ANTIRAID_STATS_CATEGORY_ID` | non    | Anti-raid  | Catégorie existante pour les 2 salons stats — sans elle, le bot en crée une nouvelle |
-| `GEMINI_API_KEY`             | oui pour Chat/Tickets/Anti-raid ; optionnelle pour Mod | Chat + Mod + Anti-raid + Tickets | Clé API Google AI (Gemini) — sans elle, Modération perd la modération de ton (IA), garde l'anti-scam par règles |
-| `GEMINI_MODEL`               | non    | Chat + Mod + Anti-raid + Tickets | Force le même modèle partout (voir note ci-dessous) |
+| `GEMINI_API_KEY`             | oui pour Tickets/Anti-raid ; optionnelle pour Mod | Mod + Anti-raid + Tickets | Clé API Google AI (Gemini) — sans elle, Modération perd la modération de ton (IA), garde l'anti-scam par règles |
+| `GEMINI_MODEL`               | non    | Mod + Anti-raid + Tickets | Force le même modèle partout (voir note ci-dessous) |
 
 Si les variables d'un bot manquent, seul ce bot ne démarre pas (message
 clair dans les logs) — les autres continuent de fonctionner normalement.
 Exceptions : `GEMINI_API_KEY` absente pour **Modération** ne l'empêche pas
 de démarrer, ça désactive juste la modération de ton par IA (l'anti-scam
-par règles continue de tourner) ; et **Tickets, Chat et Anti-raid
-dépendent tous entièrement de Modération** (même `Client` Discord) — sans
-`MOD_DISCORD_TOKEN`, aucun des trois ne démarre, quelles que soient leurs
-propres variables.
+par règles continue de tourner) ; et **Tickets et Anti-raid dépendent
+tous les deux entièrement de Modération** (même `Client` Discord) — sans
+`MOD_DISCORD_TOKEN`, ni l'un ni l'autre ne démarre, quelles que soient
+leurs propres variables.
 
 **Modèles Gemini par défaut** (si `GEMINI_MODEL` n'est pas défini) :
-`gemini-3.5-flash-lite` pour le chat et les tickets (rapide/économique,
-discussion casual/support), `gemini-3.7-flash` pour la modération et
-l'anti-raid (décisions avec de vraies conséquences — ban, kick — mieux
-vaut un modèle plus capable).
+`gemini-3.5-flash-lite` pour les tickets (rapide/économique, support
+casual), `gemini-3.7-flash` pour la modération et l'anti-raid (décisions
+avec de vraies conséquences — ban, kick — mieux vaut un modèle plus
+capable).
 ⚠️ Si `GEMINI_MODEL` est défini (ici ou sur
 bot-hosting.net), il écrase ces défauts et force le même modèle partout —
 supprime-la si tu veux garder cette différenciation.
@@ -263,8 +251,8 @@ npm start
 [bot-hosting.net](https://bot-hosting.net) est un hébergeur gratuit
 spécialisé bots Discord, en ligne depuis 2021, aucune carte requise pour le
 plan gratuit (256 Mo RAM / 20% CPU / ~500 Mo de disque). Largement
-suffisant pour `data/*.json` (moderation-strikes, tickets, historique de
-chat...) qui pèse en pratique quelques centaines de Ko au grand maximum —
+suffisant pour `data/*.json` (moderation-strikes, tickets, file d'attente...)
+qui pèse en pratique quelques centaines de Ko au grand maximum —
 pas besoin d'une vraie base de données pour ce volume, le stockage JSON
 plat de `store.js` s'en sort très bien dans cette limite. Import direct
 depuis GitHub. ⚠️ Les avis utilisateurs sont mitigés sur la stabilité du
@@ -299,41 +287,6 @@ Retourne dans l'onglet **Files** → icône **GitHub** → stratégie **"Merge"*
 push — il faut recliquer sur Sync à chaque mise à jour.
 
 ## Utilisation
-
-**Chat** : un message d'accueil et un panneau « 💬 Discussions privées avec
-l'IA » se postent tout seuls dans `#salon-avec-bot` au démarrage du bot.
-Poste un message dans ce salon, ou envoie un DM au bot, pour discuter avec
-l'IA — chaque personne a sa propre mémoire de conversation même dans le
-salon partagé (les messages des autres n'y entrent jamais). `!clear`
-réinitialise cette mémoire (les messages Discord restent visibles).
-`!delete` — réservé aux membres avec la permission **Gérer les
-messages** — supprime réellement tous les messages du salon puis reposte
-le message d'accueil (irréversible ; les messages de plus de 14 jours ne
-peuvent pas être supprimés en masse, limite imposée par Discord).
-
-Le bouton **Commencer une discussion privée** ouvre un vrai **fil privé**
-Discord rien que pour la personne qui clique — invisible pour les autres,
-sauf si elle utilise **Ajouter des membres** (bouton natif du fil, pas de
-commande à taper) pour inviter quelqu'un. Le premier message du fil pose
-4 boutons, réservés au propriétaire du fil :
-- 🗑️ **Supprimer** — efface le fil définitivement.
-- 🔄 **Réinitialiser** — efface la mémoire de l'IA, les messages restent.
-- 🔁 **Changer de conversation** — archive ce fil et en ouvre un nouveau.
-- 💾 **Enregistrer** — épingle un export texte de la discussion (10 Ko
-  max, coupé aux lignes les plus récentes si trop long).
-
-Une seule discussion privée active à la fois par personne — reclique sur
-le bouton du panneau et il te redirige vers ton fil existant tant qu'il
-n'est pas supprimé/changé.
-
-⚠️ Un fil privé n'est visible que de son créateur et des personnes
-invitées — **pas du staff**, sauf configuration. Si `TICKETS_STAFF_ROLE_ID`
-est défini (déjà utilisé par les tickets, pas besoin de le redéfinir), le
-bot chat donne au rôle staff la permission **Gérer les fils** sur
-`#salon-avec-bot` au démarrage — Discord rend alors visibles tous les fils
-de ce salon, y compris privés, à quiconque a cette permission, sans avoir
-à être ajouté individuellement à chacun. Sans cette variable, le staff ne
-voit que ce qu'on l'invite explicitement à voir.
 
 **Modération** : automatique sur tout le serveur, rien à faire. ⚠️ La
 modération de ton (insultes/harcèlement/propos haineux et abus des bots)

@@ -2,7 +2,7 @@
   "name": "botdevdc",
   "version": "1.0.0",
   "private": true,
-  "description": "Bots Discord (chat IA, modération, tickets, bienvenue, anti-raid) pour une communauté de développeurs",
+  "description": "Bots Discord (modération, tickets, bienvenue, anti-raid) pour une communauté de développeurs",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"

@@ -2,12 +2,6 @@
 
 const API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
 
-const CHAT_SYSTEM_PROMPT =
-  "Tu es un assistant IA qui discute dans un salon Discord. " +
-  "Réponds de façon naturelle et amicale, dans la même langue que l'utilisateur. " +
-  "Sois bref par défaut (quelques phrases) sauf si on te demande explicitement " +
-  "plus de détails. Reste sous 500 caractères sauf demande contraire.";
-
 const MODERATION_SYSTEM_PROMPT =
   "Tu es un modérateur automatique de contenu pour un serveur Discord. " +
   "On te donne UN SEUL message écrit par un utilisateur, à classifier. " +
@@ -112,44 +106,6 @@ class GeminiClient {
     }
 
     return resp.json();
-  }
-
-  /**
-   * @param {{role: "user" | "model", text: string}[]} history conversation
-   *   so far, oldest first (last entry should be the newest user message).
-   * @returns {Promise<string>}
-   */
-  async ask(history) {
-    const data = await this._generateContent({
-      systemInstruction: { parts: [{ text: CHAT_SYSTEM_PROMPT }] },
-      contents: history.map(({ role, text }) => ({
-        role,
-        parts: [{ text }],
-      })),
-      generationConfig: {
-        maxOutputTokens: 400,
-        temperature: 0.7,
-      },
-    });
-
-    const candidate = data.candidates?.[0];
-    if (!candidate) {
-      throw new GeminiError(
-        "Gemini a renvoyé une réponse vide (probablement bloquée par les filtres de sécurité)"
-      );
-    }
-
-    const text = (candidate.content?.parts ?? [])
-      .map((p) => p.text ?? "")
-      .join("");
-
-    if (!text.trim()) {
-      throw new GeminiError(
-        `Gemini n'a renvoyé aucun texte (finishReason: ${candidate.finishReason ?? "?"})`
-      );
-    }
-
-    return text;
   }
 
   /**

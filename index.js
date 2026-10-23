@@ -13,22 +13,21 @@ process.on("uncaughtException", (err) => {
   console.error("[process] Exception non rattrapée :", err);
 });
 
-// Modération, Tickets, Chat et Anti-raid partagent tous le même compte
-// Discord (même Client, même token MOD_DISCORD_TOKEN) — seul Bienvenue a
-// sa propre application. startXBot(modBot) de chacun attache ses propres
-// listeners sur modBot.client sans ouvrir de connexion séparée ; le
-// login() final n'arrive qu'une fois les quatre branchés dessus.
+// Modération, Tickets et Anti-raid partagent tous le même compte Discord
+// (même Client, même token MOD_DISCORD_TOKEN) — seul Bienvenue a sa propre
+// application. startXBot(modBot) de chacun attache ses propres listeners
+// sur modBot.client sans ouvrir de connexion séparée ; le login() final
+// n'arrive qu'une fois les trois branchés dessus.
 if (process.env.MOD_DISCORD_TOKEN) {
   const modBot = require("./moderation-bot").startModerationBot();
   if (modBot) {
     require("./tickets-bot").startTicketsBot(modBot);
-    require("./chat-bot").startChatBot(modBot);
     require("./antiraid-bot").startAntiRaidBot(modBot);
     modBot.client.login(modBot.discordToken);
   }
 } else {
   console.log(
-    "[modération] MOD_DISCORD_TOKEN absent — modération, tickets, chat et anti-raid (qui en dépendent tous) ne démarrent pas."
+    "[modération] MOD_DISCORD_TOKEN absent — modération, tickets et anti-raid (qui en dépendent tous) ne démarrent pas."
   );
 }
 
