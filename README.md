@@ -227,6 +227,7 @@ imposer à ta place :
 | `ANTIRAID_JOIN_THRESHOLD`    | non    | Anti-raid  | Arrivées déclenchant le mode raid (défaut 6)           |
 | `ANTIRAID_WINDOW_MS`         | non    | Anti-raid  | Fenêtre de détection en ms (défaut 10000)              |
 | `ANTIRAID_ALLOWED_BOT_IDS`   | non    | Anti-raid  | IDs des bots autorisés, séparés par virgules — vide = protection inactive |
+| `ANTIRAID_STATS_CATEGORY_ID` | non    | Anti-raid  | Catégorie existante pour les 2 salons stats — sans elle, le bot en crée une nouvelle |
 | `GEMINI_API_KEY`             | oui pour Chat/Tickets/Anti-raid ; optionnelle pour Mod | Chat + Mod + Anti-raid + Tickets | Clé API Google AI (Gemini) — sans elle, Modération perd la modération de ton (IA), garde l'anti-scam par règles |
 | `GEMINI_MODEL`               | non    | Chat + Mod + Anti-raid + Tickets | Force le même modèle partout (voir note ci-dessous) |
 
@@ -557,7 +558,9 @@ membres → Copier l'identifiant).
 
 **Statistiques serveur** : au démarrage, le bot anti-raid crée (si besoin)
 une catégorie `📊 STATISTIQUES` avec 2 salons vocaux non-rejoignables —
-`👥 Membres : N` et `🟢 En ligne : N`. **Temps réel**, pas de sondage : le
+`👥 Membres : N` et `🟢 En ligne : N`. Pour les poser dans une catégorie
+que tu as déjà créée au lieu d'en générer une nouvelle, renseigne
+`ANTIRAID_STATS_CATEGORY_ID`. **Temps réel**, pas de sondage : le
 bot est informé immédiatement (arrivée, départ, passage en ligne/hors
 ligne) via le Gateway Discord — dès qu'un compteur change, le renommage se
 déclenche tout de suite s'il ne date pas de moins de 6 min, sinon il est

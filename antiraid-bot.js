@@ -68,11 +68,12 @@ function computeRiskScore(joinInfo, otherUsernames) {
 // dédiée, renommés périodiquement pour montrer le nombre de membres et de
 // connectés — pattern classique, aucune permission/intent en plus de ce que
 // ce bot a déjà (Administrator).
-async function ensureStatsChannels(guild) {
-  let category = guild.channels.cache.find(
-    (c) => c.type === ChannelType.GuildCategory && c.name === STATS_CATEGORY_NAME
-  );
-  if (!category) {
+async function ensureStatsChannels(guild, categoryId) {
+  let category = categoryId
+    ? (guild.channels.cache.get(categoryId) ?? (await guild.channels.fetch(categoryId).catch(() => null)))
+    : guild.channels.cache.find((c) => c.type === ChannelType.GuildCategory && c.name === STATS_CATEGORY_NAME);
+
+  if (!category && !categoryId) {
     category = await guild.channels
       .create({ name: STATS_CATEGORY_NAME, type: ChannelType.GuildCategory })
       .catch((err) => {
@@ -80,7 +81,10 @@ async function ensureStatsChannels(guild) {
         return null;
       });
   }
-  if (!category) return null;
+  if (!category) {
+    if (categoryId) console.error(`[antiraid] Catégorie ANTIRAID_STATS_CATEGORY_ID (${categoryId}) introuvable.`);
+    return null;
+  }
 
   const denyConnect = [{ id: guild.roles.everyone.id, deny: [PermissionFlagsBits.Connect] }];
 
@@ -164,6 +168,10 @@ function startAntiRaidBot(modBot) {
   }
   const geminiModel = process.env.GEMINI_MODEL || "gemini-3.7-flash";
   const gemini = new GeminiClient(geminiApiKey, geminiModel);
+
+  // Optionnel — catégorie existante où poser les 2 salons stats, au lieu
+  // d'en créer une nouvelle nommée "📊 STATISTIQUES".
+  const statsCategoryId = process.env.ANTIRAID_STATS_CATEGORY_ID || null;
 
   // Liste blanche des bots du projet — vide par défaut : tant qu'elle n'est
   // pas remplie, la protection anti-bot est inactive (fail open) plutôt que
@@ -360,7 +368,7 @@ function startAntiRaidBot(modBot) {
 
     const guild = client.guilds.cache.first();
     if (guild) {
-      const statsChannels = await ensureStatsChannels(guild);
+      const statsChannels = await ensureStatsChannels(guild, statsCategoryId);
       if (statsChannels) {
         statsSyncState.channels = statsChannels;
         statsSyncState.lastUpdate = Date.now();
