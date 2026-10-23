@@ -1,8 +1,6 @@
 "use strict";
 
 const {
-  Client,
-  GatewayIntentBits,
   PermissionFlagsBits,
   ChannelType,
   ActionRowBuilder,
@@ -82,10 +80,18 @@ function buildHourOptions(dayISO) {
   return options.slice(0, 25);
 }
 
+// Tickets partage le même compte Discord (même Client, même token) que la
+// modération — pas d'application Discord séparée. `modBot` est ce que
+// `startModerationBot()` renvoie ; sans lui il n'y a littéralement aucun
+// client sur lequel attacher quoi que ce soit.
 function startTicketsBot(modBot) {
-  let discordToken, staffRoleId, panelChannelId, staffChannelId, geminiApiKey;
+  if (!modBot?.client) {
+    console.log("[tickets] Bot de modération indisponible — bot de tickets désactivé (même compte Discord, pas de token séparé).");
+    return;
+  }
+
+  let staffRoleId, panelChannelId, staffChannelId, geminiApiKey;
   try {
-    discordToken = requireEnv("TICKETS_DISCORD_TOKEN");
     staffRoleId = requireEnv("TICKETS_STAFF_ROLE_ID");
     panelChannelId = requireEnv("TICKETS_PANEL_CHANNEL_ID");
     staffChannelId = requireEnv("TICKETS_STAFF_CHANNEL_ID");
@@ -141,14 +147,12 @@ function startTicketsBot(modBot) {
     return Boolean(interaction.member?.roles.cache.has(staffRoleId));
   }
 
-  const client = new Client({
-    intents: [
-      GatewayIntentBits.Guilds,
-      GatewayIntentBits.GuildMessages,
-      GatewayIntentBits.MessageContent,
-      GatewayIntentBits.GuildVoiceStates,
-    ],
-  });
+  // Le client de modération a déjà tous les intents dont tickets a besoin
+  // (Guilds, GuildMessages, MessageContent, GuildVoiceStates) — rien à
+  // ajouter. `.once`/`.on` supportent plusieurs listeners indépendants sur
+  // le même événement, donc attacher les nôtres ici n'écrase rien de ce
+  // que moderation-bot.js y a déjà mis.
+  const client = modBot.client;
 
   async function ensurePanelPosted(channel) {
     if (ticketsState.panelMessageId) {
@@ -617,7 +621,9 @@ function startTicketsBot(modBot) {
     await message.channel.setArchived(true, "Intake terminé, en liste d'attente").catch(() => {});
   });
 
-  client.login(discordToken);
+  // Pas de client.login() ici : c'est index.js qui le fait, une fois que
+  // moderation-bot.js et tickets-bot.js ont tous les deux fini d'attacher
+  // leurs listeners sur ce client partagé.
 }
 
 module.exports = { startTicketsBot };

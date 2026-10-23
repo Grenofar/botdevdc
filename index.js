@@ -28,18 +28,17 @@ if (process.env.DISCORD_TOKEN) {
 }
 
 if (process.env.MOD_DISCORD_TOKEN) {
-  // Passé à startTicketsBot() pour signaler les abus (tickets détournés,
-  // rendez-vous manqués) au même compteur d'avertissements que la
-  // modération classique.
+  // Tickets partage le même compte Discord que la modération (même
+  // Client, pas de token/application séparé) : startTicketsBot() attache
+  // ses propres listeners sur modBot.client avant que la connexion ne
+  // s'ouvre, donc login() n'est appelé qu'une fois les deux branchés.
   modBot = require("./moderation-bot").startModerationBot();
+  if (modBot) {
+    require("./tickets-bot").startTicketsBot(modBot);
+    modBot.client.login(modBot.discordToken);
+  }
 } else {
-  console.log("[modération] MOD_DISCORD_TOKEN absent — bot de modération non démarré.");
-}
-
-if (process.env.TICKETS_DISCORD_TOKEN) {
-  require("./tickets-bot").startTicketsBot(modBot);
-} else {
-  console.log("[tickets] TICKETS_DISCORD_TOKEN absent — bot de tickets non démarré.");
+  console.log("[modération] MOD_DISCORD_TOKEN absent — bot de modération (et tickets, qui en dépend) non démarré.");
 }
 
 if (process.env.WELCOME_DISCORD_TOKEN) {

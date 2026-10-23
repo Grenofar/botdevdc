@@ -35,9 +35,11 @@ développeurs :
   vocal "hub" : le rejoindre crée un salon personnel (`🔊 Vocal de
   <pseudo>`) dans la même catégorie et y déplace la personne — le plus
   récemment créé toujours en bas de la catégorie (comportement par défaut
-  de Discord), le plus vieux en haut, et le rôle Membre garde l'accès
-  défini sur la catégorie (recopié automatiquement, un salon créé avec des
-  permissions explicites ne "sync" plus avec sa catégorie côté API). Un
+  de Discord), le plus vieux en haut, et **toutes** les permissions déjà
+  définies sur la catégorie (pour n'importe quel rôle — ex: autoriser à
+  parler sans push-to-talk) sont recopiées automatiquement sur le salon
+  créé, un salon créé avec des permissions explicites ne "sync" plus avec
+  sa catégorie côté API. Un
   panneau (Renommer / Kick / Statut du salon) est posté dans le chat de ce
   salon vocal, utilisable uniquement par son créateur — les permissions
   Discord natives correspondantes lui sont aussi accordées sur ce salon
@@ -111,8 +113,13 @@ bot — voir la section déploiement plus bas.
 
 ## Prérequis
 
-- **Une application Discord par bot** créée sur le [Discord Developer Portal](https://discord.com/developers/applications)
-  (chacune son propre token).
+- **Une application Discord par bot visible dans la liste ci-dessous** créée
+  sur le [Discord Developer Portal](https://discord.com/developers/applications)
+  (chacune son propre token) — **4 applications pour 5 bots** : Modération
+  et Tickets tournent sur le **même compte Discord** (`tickets-bot.js`
+  s'attache au `Client` déjà créé par `moderation-bot.js`, pas de
+  connexion ni de token séparés), donc une seule application couvre les
+  deux.
 - Une clé API Google AI (Gemini) sur [Google AI Studio](https://aistudio.google.com/apikey)
   (partagée par les bots chat, modération, tickets et anti-raid — optionnelle
   pour modération, voir plus bas).
@@ -122,8 +129,7 @@ bot — voir la section déploiement plus bas.
 | Bot          | Intent privilégié à activer     | Permissions à l'invitation                                  |
 |--------------|----------------------------------|----------------------------------------------------------------|
 | Chat         | Message Content Intent           | View Channels, Send Messages, Embed Links, Manage Messages, Read Message History, Create Private Threads, Send Messages in Threads, Manage Threads, Manage Roles |
-| Modération   | Message Content Intent           | **Administrator**                                                |
-| Tickets      | Message Content Intent            | View Channels, Send Messages, Embed Links, Read Message History, Create Private Threads, Send Messages in Threads, Manage Threads, Manage Channels, Manage Roles |
+| Modération + Tickets | Message Content Intent    | **Administrator**                                                |
 | Bienvenue    | Server Members Intent             | View Channels, Send Messages, Embed Links, Read Message History, Manage Roles |
 | Anti-raid    | Server Members Intent + Presence Intent | **Administrator**                                          |
 
@@ -209,7 +215,6 @@ imposer à ta place :
 | `MOD_QUARANTINE_ROLE_ID`     | non    | Modération | Rôle quarantaine — si absent, ban direct sur scam/phishing |
 | `MOD_VOICE_HUB_CHANNEL_ID`   | non    | Modération | Salon vocal "hub" — le rejoindre crée un salon vocal personnel |
 | `MOD_PANEL_CHANNEL_ID`       | non    | Modération | Salon admin où poster le panneau de boutons (liste bannis/débannir/quarantaine) |
-| `TICKETS_DISCORD_TOKEN`      | oui    | Tickets    | Token du bot                                          |
 | `TICKETS_STAFF_ROLE_ID`      | oui    | Tickets ; optionnel pour Chat | Pingé pour les rendez-vous, accès aux fils/salons créés — si défini, donne aussi au staff accès aux fils IA privés (Chat) |
 | `TICKETS_PANEL_CHANNEL_ID`   | oui    | Tickets    | Salon "Prendre un ticket" — les fils de ticket y sont créés |
 | `TICKETS_STAFF_CHANNEL_ID`   | oui    | Tickets    | File d'attente + planification des rendez-vous (menus) |
@@ -229,9 +234,11 @@ imposer à ta place :
 
 Si les variables d'un bot manquent, seul ce bot ne démarre pas (message
 clair dans les logs) — les autres continuent de fonctionner normalement.
-Exception : `GEMINI_API_KEY` absente pour **Modération** ne l'empêche pas
+Exceptions : `GEMINI_API_KEY` absente pour **Modération** ne l'empêche pas
 de démarrer, ça désactive juste la modération de ton par IA (l'anti-scam
-par règles continue de tourner).
+par règles continue de tourner) ; et **Tickets** dépend entièrement de
+**Modération** (même Client Discord) — sans `MOD_DISCORD_TOKEN`, Tickets
+ne démarre pas non plus, quelles que soient ses propres variables.
 
 **Modèles Gemini par défaut** (si `GEMINI_MODEL` n'est pas défini) :
 `gemini-3.5-flash-lite` pour le chat et les tickets (rapide/économique,

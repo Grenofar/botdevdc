@@ -16,6 +16,7 @@ const {
   UserSelectMenuBuilder,
   StringSelectMenuBuilder,
   Routes,
+  PermissionsBitField,
 } = require("discord.js");
 const { GeminiClient } = require("./gemini");
 const { requireEnv } = require("./env");
@@ -421,14 +422,30 @@ function startModerationBot() {
   // Un salon créé avec des permissionOverwrites explicites ne "sync" plus
   // automatiquement avec sa catégorie côté API (contrairement à un salon
   // créé à la main dans le client Discord, qui copie les overwrites de la
-  // catégorie au moment de la création) — on recopie donc nous-mêmes la
-  // permission du rôle Membre définie sur la catégorie, pour ne pas la
-  // perdre silencieusement sur les salons qu'on crée dedans.
-  function categoryRoleOverwrite(category, roleId) {
-    if (!category || !roleId) return null;
-    const existing = category.permissionOverwrites?.cache.get(roleId);
-    if (!existing) return null;
-    return { id: roleId, allow: existing.allow.bitfield, deny: existing.deny.bitfield };
+  // catégorie au moment de la création) — on recopie donc nous-mêmes TOUT
+  // ce qui est déjà défini sur la catégorie (pour n'importe quel rôle, pas
+  // seulement Membre : ex. "Utiliser l'activation par la voix", sans quoi
+  // tout le monde se retrouve en appuyer-pour-parler sur le salon créé
+  // alors que la catégorie l'autorisait), puis on fusionne nos propres
+  // surcharges par-dessus bit à bit — jamais en écrasant entièrement ce
+  // que la catégorie avait déjà pour ce même rôle.
+  function categorySyncedOverwrites(category, extraOverwrites) {
+    const merged = new Map();
+    if (category) {
+      for (const [roleId, perm] of category.permissionOverwrites.cache) {
+        merged.set(roleId, { allow: new PermissionsBitField(perm.allow.bitfield), deny: new PermissionsBitField(perm.deny.bitfield) });
+      }
+    }
+    for (const extra of extraOverwrites) {
+      const existing = merged.get(extra.id) ?? { allow: new PermissionsBitField(), deny: new PermissionsBitField() };
+      const extraAllow = new PermissionsBitField(extra.allow ?? []);
+      const extraDeny = new PermissionsBitField(extra.deny ?? []);
+      merged.set(extra.id, {
+        allow: existing.allow.remove(extraDeny).add(extraAllow),
+        deny: existing.deny.remove(extraAllow).add(extraDeny),
+      });
+    }
+    return [...merged.entries()].map(([id, perm]) => ({ id, allow: perm.allow, deny: perm.deny }));
   }
 
   function isTempVoiceOwner(interaction) {
@@ -468,7 +485,7 @@ function startModerationBot() {
       const member = newState.member;
       if (!hubChannel || !member) return;
 
-      const overwrites = [
+      const overwrites = categorySyncedOverwrites(hubChannel.parent, [
         { id: hubChannel.guild.roles.everyone.id, deny: [PermissionFlagsBits.SetVoiceChannelStatus] },
         {
           id: member.id,
@@ -478,9 +495,7 @@ function startModerationBot() {
             PermissionFlagsBits.SetVoiceChannelStatus,
           ],
         },
-      ];
-      const memberOverwrite = categoryRoleOverwrite(hubChannel.parent, memberRoleId);
-      if (memberOverwrite) overwrites.push(memberOverwrite);
+      ]);
 
       const created = await hubChannel.guild.channels
         .create({
@@ -831,9 +846,11 @@ function startModerationBot() {
     }
   });
 
-  client.login(discordToken);
-
-  return { applyStrike };
+  // Le login n'est pas fait ici : tickets-bot.js attache ses propres
+  // listeners sur ce même `client` (même compte Discord, pas de second
+  // bot/token) avant que la connexion ne s'ouvre — c'est index.js qui
+  // appelle `.login()`, une fois les deux branchés dessus.
+  return { applyStrike, client, discordToken };
 }
 
 module.exports = { startModerationBot };
