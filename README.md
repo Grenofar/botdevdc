@@ -98,10 +98,10 @@ bot — voir la section déploiement plus bas.
 
 | Bot          | Intent privilégié à activer     | Permissions à l'invitation                                  |
 |--------------|----------------------------------|----------------------------------------------------------------|
-| Chat         | Message Content Intent           | Send Messages, Manage Messages, Read Message History, Create Private Threads, Send Messages in Threads, Manage Threads, Manage Roles |
+| Chat         | Message Content Intent           | View Channels, Send Messages, Embed Links, Manage Messages, Read Message History, Create Private Threads, Send Messages in Threads, Manage Threads, Manage Roles |
 | Modération   | Message Content Intent           | **Administrator**                                                |
-| Tickets      | Message Content Intent            | View Channels, Send Messages, Read Message History, Manage Channels |
-| Bienvenue    | Server Members Intent             | View Channels, Send Messages, Read Message History, Manage Roles |
+| Tickets      | Message Content Intent            | View Channels, Send Messages, Embed Links, Read Message History, Manage Channels |
+| Bienvenue    | Server Members Intent             | View Channels, Send Messages, Embed Links, Read Message History, Manage Roles |
 | Anti-raid    | Server Members Intent + Presence Intent | **Administrator**                                          |
 
 ⚠️ **Modération et Anti-raid ont `Administrator`, pas une liste de
@@ -110,6 +110,16 @@ doivent voir/agir sur **tous** les salons, y compris les salons privés
 (tickets...). `Administrator` fait ignorer à Discord toutes les
 restrictions de salon pour ce rôle — c'est large, donne cette permission
 uniquement à ces deux bots, pas aux autres.
+
+⚠️ **Embed Links** est nécessaire pour tout bot qui poste un embed (Chat,
+Tickets, Bienvenue) — sans elle, l'envoi du message échoue avec
+`DiscordAPIError[50013]: Missing Permissions`, même si "Send Messages" est
+bien accordé. Et une permission accordée au rôle au niveau du **serveur**
+ne suffit pas si le salon a des **permissions personnalisées** (ex: un
+salon mis en lecture seule pour `@everyone`) — dans ce cas, ajoute une
+surcharge explicite pour le rôle du bot directement sur ce salon (icône ⚙️
+du salon → Permissions), les réglages de salon passent toujours avant ceux
+du rôle.
 
 ⚠️ Le bot **Anti-raid** a besoin en plus de **Presence Intent** (en plus de
 Server Members Intent qu'il avait déjà) pour les salons de statistiques
