@@ -1,0 +1,503 @@
+# botdevdc
+
+Cinq bots Discord en Node.js (discord.js), lancés dans le **même process**
+(un seul déploiement bot-hosting.net) mais chacun avec **sa propre
+application Discord** (son propre token), pour une communauté de
+développeurs :
+
+- **`chat-bot.js`** — discute naturellement dans un salon dédié et en DM,
+  via l'IA de Google (Gemini), avec mémoire de conversation (isolée par
+  personne dans le salon partagé). Bouton « Commencer une discussion
+  privée » qui ouvre un **fil privé** dédié — invisible aux autres sauf
+  invitation explicite (bouton natif Discord « Ajouter des membres » du
+  fil) — avec 4 contrôles pour son propriétaire : supprimer, réinitialiser
+  la mémoire IA, changer de conversation (archive + nouveau fil), ou
+  enregistrer un export texte (10 Ko max, épinglé dans le fil).
+- **`moderation-bot.js`** — modère automatiquement tout le serveur : chaque
+  message est analysé par Gemini, et en cas d'insulte/harcèlement/propos
+  haineux, le bot supprime le message et avertit l'auteur (avec un motif et
+  un exemple générés par l'IA) ; à la 2ᵉ infraction, bannissement automatique.
+  `/ban-liste` affiche les membres actuellement bannis, `/deban <id>` en
+  débannit un et réinitialise son compteur d'avertissements (permission
+  **Bannir des membres** requise pour les deux). Détection anti-scam/phishing
+  par motifs (faux liens Nitro/Discord/Steam) en plus de l'analyse Gemini :
+  si `MOD_QUARANTINE_ROLE_ID` est configuré, la personne est mise en
+  **quarantaine** (rôle Membre retiré, accès limité à un salon
+  `#quarantaine` pour plaider son cas au staff, `/quarantaine-lever` pour
+  annuler) plutôt que bannie directement ; sinon, ban immédiat (comme
+  avant). Ne touche jamais le compteur d'avertissements habituel.
+- **`tickets-bot.js`** — commande `/ticket-panel` qui poste un bouton
+  « Ouvrir un ticket ». Au clic, la personne reçoit un MP pour choisir entre
+  **parler à l'IA** (salon texte créé immédiatement, Gemini aide sur le
+  projet/problème — prévenue dès l'ouverture que le ticket est réservé aux
+  sujets liés au serveur) ou **parler au staff** (file d'attente en direct,
+  notification + 1 minute pour envoyer un message quand c'est son tour,
+  sinon la place est perdue). Tickets **texte uniquement** — pas d'option
+  vocale. Fermeture immédiate via le bouton 🔒, ou automatique après **24h**
+  pour les tickets IA. Un compte-rendu (résumé généré par l'IA) est posté
+  dans le salon staff à chaque fermeture. Pour les tickets IA, ce même
+  résumé détecte deux choses et déclenche un avertissement via
+  `moderation-bot.js` dans les deux cas (même compteur que la modération
+  classique, donc bannissement à la 2ᵉ infraction toutes sources
+  confondues) : les abus (ticket utilisé comme chatbot gratuit hors-sujet),
+  et les **tentatives d'usurpation d'autorité** (prétendre être staff/admin
+  pour convaincre l'IA de ne pas signaler quelque chose) — sauf si la
+  personne est vraiment staff ou correspond à `TICKETS_TRUSTED_ADMIN_ID`
+  (vérifié par ID Discord, jamais par pseudo). Salon privé (la personne +
+  le rôle Staff), rôle « Demandeur Staff » attribué pendant les tickets
+  humains.
+- **`welcome-bot.js`** — à l'arrivée d'un nouveau membre, annonce son arrivée
+  (avatar, pseudo, numéro de membre) dans un salon dédié en renvoyant vers
+  le salon des règles — embed structuré aux couleurs du serveur (icône,
+  footer), pas juste un mur de texte. Un bouton d'acceptation y attribue le
+  rôle « Membre ». L'annonce ne se poste qu'**une seule fois par personne**
+  (mémorisé sur disque) — reste silencieux si quelqu'un quitte puis revient.
+  Crée aussi tout seul, au démarrage, le premier espace réservé aux membres
+  vérifiés : une catégorie **💻 ESPACE DEV** avec un salon texte
+  (`💻・dev-general`) et un salon vocal (`🔊 Vocal Dev`), invisibles pour
+  tout le monde tant que le rôle Membre n'est pas attribué — c'est la base
+  du serveur : avant d'accepter les règles, un nouveau membre ne voit rien
+  d'autre que le salon des règles.
+- **`antiraid-bot.js`** — détecte les vagues d'arrivées suspectes (raid) et
+  réagit en quelques millisecondes avec les outils natifs de Discord :
+  vérification par téléphone temporaire, invitations + MP coupés
+  server-wide, puis kick/timeout automatique des comptes les plus
+  suspects selon un score de risque (âge du compte, avatar par défaut,
+  pseudos en pattern). Gemini analyse en parallèle (sans ralentir la
+  réaction) si la vague de pseudos ressemble à un raid coordonné.
+  Commandes `/raid-status`, `/lockdown`, `/unlock` pour le contrôle manuel,
+  et `/signaler-vocal` (ouverte à tout le monde, pas juste au staff) pour
+  signaler un problème dans le salon vocal où on se trouve — alerte
+  immédiate au staff avec la liste de qui est présent, sans transcription
+  ni écoute du vocal (juste un humain prévenu qui va voir par lui-même).
+  Bannit aussi **instantanément** tout bot qui rejoint le serveur sans
+  figurer dans `ANTIRAID_ALLOWED_BOT_IDS` (liste blanche des 5 bots du
+  projet). Crée aussi une catégorie `📊 STATISTIQUES` avec 2 salons vocaux
+  non-rejoignables affichant le nombre de membres et de connectés (bots
+  exclus des deux comptes) — mis à jour **en temps réel** (le bot est
+  informé immédiatement à chaque arrivée/départ/changement de statut en
+  ligne par le Gateway Discord, pas de sondage périodique), renommé dès
+  que possible dans la limite que Discord impose (2 renommages par salon
+  par 10 min max). Nécessite l'intent Presence Intent en plus.
+
+Les bots IA (chat, modération, anti-raid, tickets) partagent le même code
+Gemini (`gemini.js`) et la même clé API. Tous les bots partagent la lecture
+des variables d'environnement (`env.js`).
+
+**Persistance** : les avertissements de modération, les tickets ouverts, la
+mémoire de conversation du chat, les arrivées déjà annoncées et l'espace dev
+déjà créé sont sauvegardés sur disque (`data/*.json` via `store.js`,
+écriture atomique) et survivent à un redémarrage du bot.
+⚠️ Ça implique un changement important dans la façon de mettre à jour le
+bot — voir la section déploiement plus bas.
+
+## Prérequis
+
+- **Une application Discord par bot** créée sur le [Discord Developer Portal](https://discord.com/developers/applications)
+  (chacune son propre token).
+- Une clé API Google AI (Gemini) sur [Google AI Studio](https://aistudio.google.com/apikey)
+  (partagée par les bots chat, modération, tickets et anti-raid).
+
+### Configuration de chaque bot dans le Developer Portal
+
+| Bot          | Intent privilégié à activer     | Permissions à l'invitation                                  |
+|--------------|----------------------------------|----------------------------------------------------------------|
+| Chat         | Message Content Intent           | Send Messages, Manage Messages, Read Message History, Create Private Threads, Send Messages in Threads, Manage Threads, Manage Roles |
+| Modération   | Message Content Intent           | **Administrator**                                                |
+| Tickets      | Message Content Intent            | View Channels, Send Messages, Read Message History, Manage Channels |
+| Bienvenue    | Server Members Intent             | View Channels, Send Messages, Read Message History, Manage Roles, Manage Channels |
+| Anti-raid    | Server Members Intent + Presence Intent | **Administrator**                                          |
+
+⚠️ **Modération et Anti-raid ont `Administrator`, pas une liste de
+permissions précises** — volontaire : ce sont les deux seuls bots qui
+doivent voir/agir sur **tous** les salons, y compris les salons privés
+(tickets, espace dev...). `Administrator` fait ignorer à Discord toutes les
+restrictions de salon pour ce rôle — c'est large, donne cette permission
+uniquement à ces deux bots, pas aux autres.
+
+⚠️ Le bot **Anti-raid** a besoin en plus de **Presence Intent** (en plus de
+Server Members Intent qu'il avait déjà) pour les salons de statistiques
+(`👥 Membres` / `🟢 En ligne`) — sans ça, impossible de savoir qui est
+réellement connecté pour exclure les bots du compteur. Active-le dans
+l'onglet **Bot** de son application si ce n'est pas déjà fait.
+
+Les "Privileged Gateway Intents" se trouvent dans l'onglet **Bot** de
+chaque application. Les permissions se choisissent dans **OAuth2 → URL
+Generator** (scope `bot`, + `applications.commands` pour les bots
+modération, tickets et anti-raid qui utilisent des commandes slash) ; l'URL
+générée en bas de page sert à inviter le bot sur le serveur. ⚠️ Si le bot
+modération a été invité **avant** l'ajout de `/ban-liste`/`/deban`, il faut
+le réinviter avec ce scope en plus pour que ces commandes apparaissent (une
+invitation existante ne se met pas à jour toute seule). Même chose pour le
+bot **chat** si invité avant l'ajout des discussions privées : réinvite-le
+avec les 4 nouvelles permissions (Create Private Threads, Send Messages in
+Threads, Manage Threads, Manage Roles) pour que le bouton fonctionne et que
+le staff ait accès aux fils. Idem pour le bot **bienvenue** si invité avant
+l'ajout de l'espace dev auto-créé : réinvite-le avec **Manage Channels** en
+plus, sinon il ne pourra pas créer la catégorie/les salons.
+
+Les commandes slash (`/ticket-panel`, `/raid-status`, etc.) s'enregistrent
+au niveau du serveur (pas globalement) : elles apparaissent
+**immédiatement** après un redémarrage, pas besoin d'attendre — l'attente
+jusqu'à 1h ne concerne que les commandes globales, qu'on n'utilise pas ici.
+
+Pour le bot **bienvenue**, après l'avoir invité, remonte son rôle
+au-dessus du rôle "vérifié" dans Paramètres du serveur → Rôles (sinon il
+n'aura pas le droit de l'attribuer). Pour le bot **tickets**, le rôle Staff
+doit être marqué "Mentionnable" (Paramètres du serveur → Rôles → Staff) pour
+que la notification en ping fonctionne vraiment, et le bot doit pouvoir
+voir/écrire dans le salon `TICKETS_STAFF_CHANNEL_ID` (normalement déjà le
+cas avec les permissions du tableau ci-dessus, sauf si ce salon a des
+restrictions spécifiques).
+
+`CHANNEL_ID` (bot de chat) et `WELCOME_CHANNEL_ID` s'obtiennent par clic
+droit sur le salon → Copier l'identifiant (Mode développeur requis :
+Discord → Réglages → Avancés → Mode développeur). Même méthode pour les IDs
+de rôle (`TICKETS_STAFF_ROLE_ID`, `TICKETS_REQUESTER_ROLE_ID`,
+`WELCOME_VERIFIED_ROLE_ID`) — crée d'abord ces rôles dans Paramètres du
+serveur → Rôles s'ils n'existent pas encore (ex: "Staff", "Demandeur
+Staff", "Membre").
+
+### La base du serveur : accès bloqué avant vérification
+
+Ce projet part du principe qu'un nouveau membre ne doit **rien voir** avant
+d'avoir accepté les règles (bouton ✅ du bot bienvenue). C'est une question
+de permissions de salon côté Discord, pas quelque chose qu'un bot peut
+imposer à ta place :
+
+1. Dans Paramètres du serveur → Rôles, assure-toi que `@everyone` n'a pas
+   la permission **Voir le salon** sur tes catégories (sauf celle qui
+   contient le salon des règles — `WELCOME_CHANNEL_ID` — qui doit rester
+   visible de tous).
+2. Donne la permission **Voir le salon** au rôle Membre (`WELCOME_VERIFIED_ROLE_ID`)
+   sur chaque catégorie que tu veux débloquer une fois vérifié.
+
+Le bot bienvenue applique déjà ce principe lui-même sur l'espace qu'il crée
+(catégorie `💻 ESPACE DEV`) : `@everyone` refusé, rôle Membre autorisé,
+posé automatiquement au démarrage — pas besoin de le configurer à la main
+pour cette catégorie précise.
+
+## Variables d'environnement
+
+| Variable                    | Requis | Bot        | Description                                       |
+|------------------------------|--------|------------|-----------------------------------------------------|
+| `DISCORD_TOKEN`              | oui    | Chat       | Token du bot                                         |
+| `CHANNEL_ID`                 | oui    | Chat       | Salon où discuter                                     |
+| `MOD_DISCORD_TOKEN`          | oui    | Modération | Token du bot                                          |
+| `MOD_QUARANTINE_ROLE_ID`     | non    | Modération | Rôle quarantaine — si absent, ban direct sur scam/phishing |
+| `TICKETS_DISCORD_TOKEN`      | oui    | Tickets    | Token du bot                                          |
+| `TICKETS_STAFF_ROLE_ID`      | oui    | Tickets ; optionnel pour Chat | Rôle qui a accès aux tickets — si défini, donne aussi au staff accès aux fils IA privés (Chat) |
+| `TICKETS_REQUESTER_ROLE_ID`  | oui    | Tickets    | Rôle attribué pendant qu'un ticket est ouvert          |
+| `TICKETS_PANEL_CHANNEL_ID`   | oui    | Tickets    | Salon où poster le panneau "Ouvrir un ticket"          |
+| `TICKETS_STAFF_CHANNEL_ID`   | oui    | Tickets    | Salon des file d'attente / notifications / comptes-rendus |
+| `TICKETS_CATEGORY_ID`        | non    | Tickets    | Catégorie où créer les salons de ticket               |
+| `TICKETS_TRUSTED_ADMIN_ID`   | non    | Tickets    | ID Discord (pas pseudo) autorisé à ne pas être signalé par l'anti-usurpation |
+| `WELCOME_DISCORD_TOKEN`      | oui    | Bienvenue  | Token du bot                                          |
+| `WELCOME_CHANNEL_ID`         | oui    | Bienvenue  | Salon où poster les règles + le bouton                |
+| `WELCOME_ARRIVAL_CHANNEL_ID` | oui    | Bienvenue  | Salon où annoncer chaque nouvelle arrivée              |
+| `WELCOME_VERIFIED_ROLE_ID`   | oui    | Bienvenue  | Rôle donné une fois vérifié — débloque aussi l'espace dev auto-créé |
+| `ANTIRAID_DISCORD_TOKEN`     | oui    | Anti-raid  | Token du bot                                          |
+| `ANTIRAID_ALERT_CHANNEL_ID`  | oui    | Anti-raid  | Salon des alertes (staff uniquement)                   |
+| `ANTIRAID_STAFF_ROLE_ID`     | oui    | Anti-raid  | Rôle notifié en cas de raid                            |
+| `ANTIRAID_JOIN_THRESHOLD`    | non    | Anti-raid  | Arrivées déclenchant le mode raid (défaut 6)           |
+| `ANTIRAID_WINDOW_MS`         | non    | Anti-raid  | Fenêtre de détection en ms (défaut 10000)              |
+| `ANTIRAID_ALLOWED_BOT_IDS`   | non    | Anti-raid  | IDs des bots autorisés, séparés par virgules — vide = protection inactive |
+| `GEMINI_API_KEY`             | oui    | Chat + Mod + Anti-raid + Tickets | Clé API Google AI (Gemini) |
+| `GEMINI_MODEL`               | non    | Chat + Mod + Anti-raid + Tickets | Force le même modèle partout (voir note ci-dessous) |
+
+Si les variables d'un bot manquent, seul ce bot ne démarre pas (message
+clair dans les logs) — les autres continuent de fonctionner normalement.
+
+**Modèles Gemini par défaut** (si `GEMINI_MODEL` n'est pas défini) :
+`gemini-3.5-flash-lite` pour le chat et les tickets (rapide/économique,
+discussion casual/support), `gemini-3.7-flash` pour la modération et
+l'anti-raid (décisions avec de vraies conséquences — ban, kick — mieux
+vaut un modèle plus capable).
+⚠️ Si `GEMINI_MODEL` est défini (ici ou sur
+bot-hosting.net), il écrase ces défauts et force le même modèle partout —
+supprime-la si tu veux garder cette différenciation.
+
+## Développement local
+
+```bash
+npm install
+cp .env.example .env
+# éditer .env avec les tokens/IDs des bots que tu veux tester
+npm start
+```
+
+## Déploiement sur bot-hosting.net (gratuit, sans carte bancaire)
+
+[bot-hosting.net](https://bot-hosting.net) est un hébergeur gratuit
+spécialisé bots Discord, en ligne depuis 2021, aucune carte requise pour le
+plan gratuit (256 Mo RAM / 20% CPU / ~500 Mo de disque). Largement
+suffisant pour `data/*.json` (moderation-strikes, tickets, historique de
+chat...) qui pèse en pratique quelques centaines de Ko au grand maximum —
+pas besoin d'une vraie base de données pour ce volume, le stockage JSON
+plat de `store.js` s'en sort très bien dans cette limite. Import direct
+depuis GitHub. ⚠️ Les avis utilisateurs sont mitigés sur la stabilité du
+plan gratuit (voir [Trustpilot](https://www.trustpilot.com/review/bot-hosting.net))
+— teste avant de t'y fier à 100%.
+
+1. Crée un compte sur [bot-hosting.net](https://bot-hosting.net).
+2. **Créer un serveur** → choisis le runtime **Node.js**.
+3. Dans l'onglet **Files** (ou pendant la création), clique l'icône
+   **GitHub** → colle l'URL de ce dépôt (`https://github.com/Grenofar/botdevdc`),
+   branche `main` → stratégie **"Replace all files"** (uniquement pour ce
+   tout premier import, le dossier `data/` n'existe pas encore) → **Sync**.
+4. Onglet **Startup** → vérifie que l'**Entry File (STARTUP_FILE)** pointe
+   vers `index.js` (il démarre tous les bots automatiquement).
+5. Onglet **Startup**/**Variables** → ajoute les variables du tableau
+   ci-dessus, pour les bots que tu veux activer.
+6. Démarre le serveur, vérifie dans la **console** que chaque bot annonce
+   `Connecté en tant que ...`.
+
+### Mettre à jour le bot après un `git push`
+
+⚠️ **À partir de maintenant, utilise la stratégie "Merge" et plus jamais
+"Replace all files"** pour les mises à jour : "Replace all files" supprime
+tout ce qui est déjà sur le serveur avant de recopier le dépôt, ce qui
+effacerait le dossier `data/` (avertissements, tickets, mémoire de
+conversation, arrivées déjà annoncées, espace dev déjà créé) à chaque mise
+à jour du code. "Merge" garde les fichiers existants et ne touche qu'à ceux
+du dépôt (`data/` n'y est pas, donc jamais concerné).
+
+Retourne dans l'onglet **Files** → icône **GitHub** → stratégie **"Merge"**
+→ **Sync**, puis redémarre le serveur. Ce n'est pas automatique à chaque
+push — il faut recliquer sur Sync à chaque mise à jour.
+
+## Utilisation
+
+**Chat** : un message d'accueil et un panneau « 💬 Discussions privées avec
+l'IA » se postent tout seuls dans `#salon-avec-bot` au démarrage du bot.
+Poste un message dans ce salon, ou envoie un DM au bot, pour discuter avec
+l'IA — chaque personne a sa propre mémoire de conversation même dans le
+salon partagé (les messages des autres n'y entrent jamais). `!clear`
+réinitialise cette mémoire (les messages Discord restent visibles).
+`!delete` — réservé aux membres avec la permission **Gérer les
+messages** — supprime réellement tous les messages du salon puis reposte
+le message d'accueil (irréversible ; les messages de plus de 14 jours ne
+peuvent pas être supprimés en masse, limite imposée par Discord).
+
+Le bouton **Commencer une discussion privée** ouvre un vrai **fil privé**
+Discord rien que pour la personne qui clique — invisible pour les autres,
+sauf si elle utilise **Ajouter des membres** (bouton natif du fil, pas de
+commande à taper) pour inviter quelqu'un. Le premier message du fil pose
+4 boutons, réservés au propriétaire du fil :
+- 🗑️ **Supprimer** — efface le fil définitivement.
+- 🔄 **Réinitialiser** — efface la mémoire de l'IA, les messages restent.
+- 🔁 **Changer de conversation** — archive ce fil et en ouvre un nouveau.
+- 💾 **Enregistrer** — épingle un export texte de la discussion (10 Ko
+  max, coupé aux lignes les plus récentes si trop long).
+
+Une seule discussion privée active à la fois par personne — reclique sur
+le bouton du panneau et il te redirige vers ton fil existant tant qu'il
+n'est pas supprimé/changé.
+
+⚠️ Un fil privé n'est visible que de son créateur et des personnes
+invitées — **pas du staff**, sauf configuration. Si `TICKETS_STAFF_ROLE_ID`
+est défini (déjà utilisé par les tickets, pas besoin de le redéfinir), le
+bot chat donne au rôle staff la permission **Gérer les fils** sur
+`#salon-avec-bot` au démarrage — Discord rend alors visibles tous les fils
+de ce salon, y compris privés, à quiconque a cette permission, sans avoir
+à être ajouté individuellement à chacun. Sans cette variable, le staff ne
+voit que ce qu'on l'invite explicitement à voir.
+
+**Modération** : automatique sur tout le serveur, rien à faire. Détecte
+insultes/harcèlement/propos haineux et abus des bots (spam de commandes).
+1ʳᵉ infraction = avertissement **en message privé** (motif + exemple
+générés par l'IA) — si les MP sont fermés, l'avertissement passe dans le
+salon à la place. 2ᵉ = bannissement (avec tentative de MP juste avant,
+puisqu'après le ban ce ne sera plus possible).
+
+`/ban-liste` (permission **Bannir des membres**) affiche jusqu'à 25 des
+membres actuellement bannis (pseudo, ID, motif). `/deban <id>` débannit —
+copie l'ID depuis `/ban-liste` — et remet son compteur d'avertissements à
+zéro, pour éviter qu'une infraction mineure le re-bannisse instantanément
+au seuil déjà atteint.
+
+**Anti-scam/phishing** : détection par motifs (regex), pas par Gemini —
+faux liens Nitro/Discord/Steam (`discrod`, `dlscord-nitro`,
+`steamcommunlty`, etc.). Ne touche jamais au compteur d'avertissements
+habituel — c'est une conséquence à part, indépendante de la modération de
+ton classique.
+
+Si `MOD_QUARANTINE_ROLE_ID` est configuré : la personne est mise en
+**quarantaine** au lieu d'être bannie — rôle Membre retiré (variable
+`WELCOME_VERIFIED_ROLE_ID`, optionnelle), rôle quarantaine ajouté, accès
+au serveur limité à un salon `#quarantaine` créé automatiquement (visible
+par le rôle quarantaine et, si `TICKETS_STAFF_ROLE_ID` est défini, par le
+staff) où elle peut plaider son cas. `/quarantaine-lever <joueur>`
+(permission **Gérer les rôles**) annule la quarantaine : retire le rôle
+quarantaine, redonne le rôle Membre.
+
+Si `MOD_QUARANTINE_ROLE_ID` n'est **pas** configuré : comportement
+précédent, **bannissement immédiat** sans avertissement préalable — un
+lien de ce genre vient presque toujours d'un compte compromis.
+
+⚠️ Liste de motifs non exhaustive (arms race classique du phishing) — à
+enrichir dans `moderation-bot.js` (`PHISHING_PATTERNS`) si de nouveaux
+patterns apparaissent sur le serveur.
+
+⚠️ **Vocal non couvert** : la modération ne s'applique qu'au texte. Un bot
+ne peut être que dans un seul salon vocal à la fois par serveur, et
+transcrire/écouter la voix des membres pose un vrai problème de
+consentement (lois sur l'enregistrement, politique de Discord,
+probablement des mineurs sur le serveur) en plus d'être trop lourd pour
+l'hébergement actuel — volontairement pas implémenté. À la place :
+`/signaler-vocal` (bot anti-raid, voir plus bas) permet à n'importe qui
+d'alerter le staff sur un salon vocal précis, pour qu'un humain aille
+juger par lui-même — pas de transcription, pas de décision automatique.
+
+**Tickets** : le panneau « Ouvrir un ticket » se poste tout seul dans
+`TICKETS_PANEL_CHANNEL_ID` au démarrage du bot. La commande `/ticket-panel`
+permet d'en reposter un manuellement ailleurs si besoin.
+
+Au clic, la personne reçoit un MP lui demandant **IA** ou **staff humain** :
+
+- **IA** : salon texte privé créé immédiatement, Gemini discute directement
+  avec la personne (aide sur un projet, un problème, quelque chose qui
+  s'est mal passé). Le salon s'ouvre avec un avertissement clair : réservé
+  aux sujets liés au serveur ou à un vrai problème, un usage hors-sujet
+  déclenche un avertissement de modération. Le staff a accès au salon s'il
+  veut suivre/intervenir. Se ferme automatiquement (avec compte-rendu)
+  **24h après son ouverture**, même sans clic sur 🔒 — vérifié toutes les
+  30 min, donc survit à un redémarrage du bot entre-temps.
+- **Staff humain** : mise en **file d'attente** directe (affichée en direct
+  dans `TICKETS_STAFF_CHANNEL_ID`, mise à jour à chaque changement). Quand
+  c'est son tour : le salon est créé, la personne est pingée et a
+  **1 minute** pour envoyer un message — sinon la place est perdue et il
+  faut redemander un ticket. Une fois le message envoyé,
+  `TICKETS_STAFF_CHANNEL_ID` reçoit une alerte
+  `@Staff, @personne vous attend dans #salon`.
+
+⚠️ **Texte uniquement, pas d'option vocale** — les deux parcours (IA et
+staff humain) créent un salon texte, pas de choix vocal.
+
+À la fermeture d'un ticket (bouton 🔒, immédiate — ou automatique après 24h
+pour les tickets IA), un **compte-rendu** est posté dans
+`TICKETS_STAFF_CHANNEL_ID` : utilisateur, type, durée, et un résumé généré
+par l'IA.
+
+Pour les tickets **IA**, la même analyse détecte deux choses et déclenche,
+dans les deux cas, un avertissement via `moderation-bot.js` sur le même
+compteur que la modération de salon classique (bannissement automatique à
+la 2ᵉ infraction, toutes sources confondues) :
+
+- **Abus** : ticket ouvert pour discuter de tout et n'importe quoi sans
+  rapport avec le support (devoirs, questions générales...) au lieu d'un
+  vrai problème/projet.
+- **Usurpation d'autorité** : la personne prétend être staff/admin (ou dit
+  à l'IA de ne pas la signaler) pour éviter les conséquences. Avant de
+  déclencher l'avertissement, le bot vérifie si c'est vrai : rôle staff
+  (`TICKETS_STAFF_ROLE_ID`), ou ID Discord correspondant à
+  `TICKETS_TRUSTED_ADMIN_ID` s'il est configuré. ⚠️ Vérifié par **ID**, pas
+  par pseudo — un pseudo se change librement, donc se faire appeler comme
+  la personne de confiance ne suffit pas à passer le contrôle.
+
+Le compte-rendu affiche le résultat de chaque détection (avertissement
+envoyé / bannissement / vérifié légitime, aucune action). Si
+`moderation-bot.js` n'est pas configuré (`MOD_DISCORD_TOKEN` absent), les
+détections sont quand même signalées dans le compte-rendu mais sans
+conséquence automatique.
+
+**Bienvenue** : l'embed de règlement (icône du serveur, sections
+Règles/Modération/Anti-raid, footer) se poste tout seul dans
+`WELCOME_CHANNEL_ID` au démarrage du bot. Chaque nouvelle arrivée déclenche
+en plus une annonce (avatar, pseudo, "Membre n° X") dans
+`WELCOME_ARRIVAL_CHANNEL_ID`, avec un lien vers le salon des règles —
+**une seule fois par personne** (mémorisé dans `data/welcome-announced.json`),
+pour éviter le spam si quelqu'un rejoint/quitte/rejoint le serveur
+plusieurs fois. Le bouton ✅ (après lecture des règles) attribue le rôle
+Membre — configure les permissions de tes salons pour qu'ils exigent ce
+rôle si tu veux vraiment bloquer l'accès avant vérification (voir la
+section "La base du serveur" plus haut).
+
+Au démarrage, ce même bot crée aussi (si besoin) la catégorie
+**💻 ESPACE DEV** avec un salon texte (`💻・dev-general`) et un salon vocal
+(`🔊 Vocal Dev`), avec les permissions déjà posées : `@everyone` refusé,
+rôle Membre (`WELCOME_VERIFIED_ROLE_ID`) autorisé. Idempotent — relance le
+bot sans risque de doublon, ça ne crée que ce qui manque, et les IDs créés
+sont mémorisés dans `data/welcome-state.json`.
+
+**Anti-raid** : automatique, rien à faire par défaut. Dès que
+`ANTIRAID_JOIN_THRESHOLD` arrivées se produisent en moins de
+`ANTIRAID_WINDOW_MS`, le bot :
+
+1. Passe le niveau de vérification du serveur à **"Téléphone vérifié"**
+   (le plus strict que Discord propose) ;
+2. Coupe les invitations et les messages privés sur tout le serveur pendant
+   10 min (fonction "Security Actions" native de Discord) ;
+3. Note chaque nouvel arrivant (âge du compte, avatar par défaut, pseudo en
+   pattern) et sanctionne automatiquement selon le score : **kick** si très
+   suspect, **timeout 1h** si moyennement suspect, rien si le profil est
+   banal (garde-fou : jamais plus de 50 kicks automatiques par épisode) ;
+4. Alerte `ANTIRAID_ALERT_CHANNEL_ID` en pingant `ANTIRAID_STAFF_ROLE_ID`,
+   avec la liste des comptes de la vague, puis complète l'alerte avec
+   l'analyse de Gemini sur le pattern des pseudos (générés/coordonnés vs
+   croissance organique) ;
+5. Revient à la normale (niveau de vérification et invitations/MP restaurés
+   exactement comme avant) après 5 min sans nouvelle arrivée suspecte.
+
+Commandes (réservées à la permission **Gérer le serveur**) :
+- `/raid-status` — état actuel, nombre d'arrivées suivies, niveau de
+  vérification en cours.
+- `/lockdown [minutes]` — déclenche un verrouillage manuel (par défaut
+  10 min), pour réagir à quelque chose que la détection automatique n'a
+  pas capté.
+- `/unlock` — lève le verrouillage en cours, automatique ou manuel.
+
+**Signalement vocal** : `/signaler-vocal [raison]`, utilisable par
+n'importe qui (pas réservée au staff), signale le salon vocal où la
+personne qui tape la commande est **actuellement connectée**. Poste une
+alerte dans `ANTIRAID_ALERT_CHANNEL_ID` avec qui a signalé, quel salon,
+le motif (optionnel), et la liste de qui s'y trouve — le staff va ensuite
+écouter par lui-même. Volontairement **pas de transcription ni d'écoute
+automatique du vocal** (voir plus haut, section Modération) : ce n'est
+qu'une alerte, jamais une décision automatique.
+
+⚠️ **Les seuils par défaut sont un point de départ**, pas une vérité
+universelle — un gros serveur avec une croissance organique rapide peut
+déclencher de faux positifs avec `ANTIRAID_JOIN_THRESHOLD=6`. Augmente-le si
+besoin. Le kick/timeout automatique repose sur des heuristiques (âge du
+compte, avatar, pattern de pseudo), pas une certitude : un utilisateur
+légitime avec un compte tout neuf peut être timeout par erreur — vérifie
+`/raid-status` et les logs après un épisode.
+
+**Anti-bot** : tout compte bot qui rejoint le serveur et dont l'ID n'est
+pas dans `ANTIRAID_ALLOWED_BOT_IDS` est **banni instantanément**, avec une
+alerte dans `ANTIRAID_ALERT_CHANNEL_ID`. ⚠️ Tant que cette variable est
+vide/absente, la protection est **inactive** (aucun bot n'est banni) —
+volontaire, pour ne pas risquer de bannir un des 5 bots légitimes du
+projet sur un serveur pas encore configuré. Remplis-la avec les 5 IDs
+**avant** d'inviter un nouveau bot, sinon il sera banni à son arrivée
+(clic droit sur le bot dans la liste des membres → Copier l'identifiant).
+
+**Statistiques serveur** : au démarrage, le bot anti-raid crée (si besoin)
+une catégorie `📊 STATISTIQUES` avec 2 salons vocaux non-rejoignables —
+`👥 Membres : N` et `🟢 En ligne : N`. **Temps réel**, pas de sondage : le
+bot est informé immédiatement (arrivée, départ, passage en ligne/hors
+ligne) via le Gateway Discord — dès qu'un compteur change, le renommage se
+déclenche tout de suite s'il ne date pas de moins de 6 min, sinon il est
+programmé pile pour la fin de ce délai (jamais plus tard que nécessaire).
+Ce délai de 6 min n'est pas arbitraire : Discord limite le renommage d'un
+salon à 2 fois par 10 min, donc c'est le minimum sûr pour ne jamais
+échouer un renommage. Une resynchronisation de sécurité tourne aussi
+toutes les 30 min, au cas où un événement de présence serait manqué (rare,
+mais Discord ne garantit pas une livraison à 100% sur les gros serveurs).
+Les **bots ne sont jamais comptés** dans les deux chiffres (seulement les
+vrais membres humains) — ça demande de connaître le statut de présence de
+chaque membre, d'où l'intent **Presence Intent** à activer en plus (voir
+plus haut). Aucune variable à ajouter, ça marche dès que le bot anti-raid
+est configuré et l'intent activé.
+
+⚠️ **À savoir (général)** : la classification de modération est faite par
+une IA, elle peut se tromper (faux positifs comme faux négatifs) — teste
+sur un serveur non critique avant de l'activer en production. Chaque
+message envoyé sur le serveur déclenche un appel à l'API Gemini (bot
+modération) : sur un serveur très actif, ça peut consommer vite le quota
+gratuit. Les avertissements de modération, les tickets ouverts, la mémoire
+de conversation et les arrivées déjà annoncées survivent à un redémarrage
+(sauvegardés dans `data/`) ; seul l'état anti-raid reste en RAM (par nature
+éphémère — un raid détecté 10 minutes avant un redémarrage n'a plus de sens
+à "reprendre").
