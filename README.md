@@ -13,19 +13,20 @@ développeurs :
   fil) — avec 4 contrôles pour son propriétaire : supprimer, réinitialiser
   la mémoire IA, changer de conversation (archive + nouveau fil), ou
   enregistrer un export texte (10 Ko max, épinglé dans le fil).
-- **`moderation-bot.js`** — modère automatiquement tout le serveur : chaque
-  message est analysé par Gemini, et en cas d'insulte/harcèlement/propos
-  haineux, le bot supprime le message et avertit l'auteur (avec un motif et
-  un exemple générés par l'IA) ; à la 2ᵉ infraction, bannissement automatique.
+- **`moderation-bot.js`** — modère automatiquement tout le serveur. Détection
+  anti-scam/phishing par motifs (faux liens Nitro/Discord/Steam) **toujours
+  active, même sans `GEMINI_API_KEY`** : si `MOD_QUARANTINE_ROLE_ID` est
+  configuré, la personne est mise en **quarantaine** (rôle Membre retiré,
+  accès limité à un salon `#quarantaine` pour plaider son cas au staff,
+  `/quarantaine-lever` pour annuler) plutôt que bannie directement ; sinon,
+  ban immédiat. Ne touche jamais le compteur d'avertissements habituel.
+  Si `GEMINI_API_KEY` **est** configurée, chaque message est en plus
+  analysé par Gemini, et en cas d'insulte/harcèlement/propos haineux, le
+  bot supprime le message et avertit l'auteur (avec un motif et un exemple
+  générés par l'IA) ; à la 2ᵉ infraction, bannissement automatique.
   `/ban-liste` affiche les membres actuellement bannis, `/deban <id>` en
   débannit un et réinitialise son compteur d'avertissements (permission
-  **Bannir des membres** requise pour les deux). Détection anti-scam/phishing
-  par motifs (faux liens Nitro/Discord/Steam) en plus de l'analyse Gemini :
-  si `MOD_QUARANTINE_ROLE_ID` est configuré, la personne est mise en
-  **quarantaine** (rôle Membre retiré, accès limité à un salon
-  `#quarantaine` pour plaider son cas au staff, `/quarantaine-lever` pour
-  annuler) plutôt que bannie directement ; sinon, ban immédiat (comme
-  avant). Ne touche jamais le compteur d'avertissements habituel.
+  **Bannir des membres** requise pour les deux).
 - **`tickets-bot.js`** — commande `/ticket-panel` qui poste un bouton
   « Ouvrir un ticket ». Au clic, la personne reçoit un MP pour choisir entre
   **parler à l'IA** (salon texte créé immédiatement, Gemini aide sur le
@@ -93,7 +94,8 @@ bot — voir la section déploiement plus bas.
 - **Une application Discord par bot** créée sur le [Discord Developer Portal](https://discord.com/developers/applications)
   (chacune son propre token).
 - Une clé API Google AI (Gemini) sur [Google AI Studio](https://aistudio.google.com/apikey)
-  (partagée par les bots chat, modération, tickets et anti-raid).
+  (partagée par les bots chat, modération, tickets et anti-raid — optionnelle
+  pour modération, voir plus bas).
 
 ### Configuration de chaque bot dans le Developer Portal
 
@@ -202,11 +204,14 @@ imposer à ta place :
 | `ANTIRAID_JOIN_THRESHOLD`    | non    | Anti-raid  | Arrivées déclenchant le mode raid (défaut 6)           |
 | `ANTIRAID_WINDOW_MS`         | non    | Anti-raid  | Fenêtre de détection en ms (défaut 10000)              |
 | `ANTIRAID_ALLOWED_BOT_IDS`   | non    | Anti-raid  | IDs des bots autorisés, séparés par virgules — vide = protection inactive |
-| `GEMINI_API_KEY`             | oui    | Chat + Mod + Anti-raid + Tickets | Clé API Google AI (Gemini) |
+| `GEMINI_API_KEY`             | oui pour Chat/Tickets/Anti-raid ; optionnelle pour Mod | Chat + Mod + Anti-raid + Tickets | Clé API Google AI (Gemini) — sans elle, Modération perd la modération de ton (IA), garde l'anti-scam par règles |
 | `GEMINI_MODEL`               | non    | Chat + Mod + Anti-raid + Tickets | Force le même modèle partout (voir note ci-dessous) |
 
 Si les variables d'un bot manquent, seul ce bot ne démarre pas (message
 clair dans les logs) — les autres continuent de fonctionner normalement.
+Exception : `GEMINI_API_KEY` absente pour **Modération** ne l'empêche pas
+de démarrer, ça désactive juste la modération de ton par IA (l'anti-scam
+par règles continue de tourner).
 
 **Modèles Gemini par défaut** (si `GEMINI_MODEL` n'est pas défini) :
 `gemini-3.5-flash-lite` pour le chat et les tickets (rapide/économique,
@@ -303,12 +308,14 @@ de ce salon, y compris privés, à quiconque a cette permission, sans avoir
 à être ajouté individuellement à chacun. Sans cette variable, le staff ne
 voit que ce qu'on l'invite explicitement à voir.
 
-**Modération** : automatique sur tout le serveur, rien à faire. Détecte
-insultes/harcèlement/propos haineux et abus des bots (spam de commandes).
-1ʳᵉ infraction = avertissement **en message privé** (motif + exemple
-générés par l'IA) — si les MP sont fermés, l'avertissement passe dans le
-salon à la place. 2ᵉ = bannissement (avec tentative de MP juste avant,
-puisqu'après le ban ce ne sera plus possible).
+**Modération** : automatique sur tout le serveur, rien à faire. ⚠️ La
+modération de ton (insultes/harcèlement/propos haineux et abus des bots)
+**nécessite `GEMINI_API_KEY`** — sans cette clé, le bot tourne quand même
+mais seul l'anti-scam/phishing ci-dessous reste actif. Avec la clé : 1ʳᵉ
+infraction = avertissement **en message privé** (motif + exemple générés
+par l'IA) — si les MP sont fermés, l'avertissement passe dans le salon à
+la place. 2ᵉ = bannissement (avec tentative de MP juste avant, puisqu'après
+le ban ce ne sera plus possible).
 
 `/ban-liste` (permission **Bannir des membres**) affiche jusqu'à 25 des
 membres actuellement bannis (pseudo, ID, motif). `/deban <id>` débannit —

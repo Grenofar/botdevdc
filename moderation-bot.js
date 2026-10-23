@@ -38,17 +38,26 @@ function findScamReason(content) {
 }
 
 function startModerationBot() {
-  let discordToken, geminiApiKey;
+  let discordToken;
   try {
     discordToken = requireEnv("MOD_DISCORD_TOKEN");
-    geminiApiKey = requireEnv("GEMINI_API_KEY");
   } catch (err) {
     console.error(`[modération] ${err.message} — bot de modération désactivé.`);
     return null;
   }
-  const geminiModel = process.env.GEMINI_MODEL || "gemini-3.7-flash";
 
-  const gemini = new GeminiClient(geminiApiKey, geminiModel);
+  // Optionnelle (contrairement aux autres bots IA) : sans elle, le bot
+  // démarre quand même mais la modération de ton (insultes/harcèlement,
+  // 100% IA, aucun équivalent par règles) reste inactive — seul l'anti-
+  // scam/phishing par règles ci-dessus continue de tourner.
+  const geminiApiKey = process.env.GEMINI_API_KEY || null;
+  const geminiModel = process.env.GEMINI_MODEL || "gemini-3.7-flash";
+  const gemini = geminiApiKey ? new GeminiClient(geminiApiKey, geminiModel) : null;
+  if (!gemini) {
+    console.warn(
+      "[modération] GEMINI_API_KEY absente — modération de ton (IA) désactivée, anti-scam/phishing par règles toujours actif."
+    );
+  }
 
   // Optionnels : si absents, le scam/phishing retombe sur un ban direct
   // (comportement précédent) plutôt que de désactiver tout le bot pour une
@@ -243,6 +252,10 @@ function startModerationBot() {
       }
       return;
     }
+
+    // Pas de clé Gemini configurée : rien d'autre à vérifier, la modération
+    // de ton n'a pas d'équivalent par règles.
+    if (!gemini) return;
 
     let result;
     try {
