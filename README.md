@@ -23,7 +23,8 @@ développeurs :
   Si `GEMINI_API_KEY` **est** configurée, chaque message est en plus
   analysé par Gemini, et en cas d'insulte/harcèlement/propos haineux, le
   bot supprime le message et avertit l'auteur (avec un motif et un exemple
-  générés par l'IA) ; à la 2ᵉ infraction, bannissement automatique.
+  générés par l'IA) ; à la **3ᵉ infraction**, bannissement automatique (1ʳᵉ
+  et 2ᵉ = avertissement en MP).
   `/ban-liste` affiche les membres actuellement bannis, `/deban <id>` en
   débannit un et réinitialise son compteur d'avertissements (permission
   **Bannir des membres** requise pour les deux) ; si `MOD_PANEL_CHANNEL_ID`
@@ -34,31 +35,38 @@ développeurs :
   vocal "hub" : le rejoindre crée un salon personnel (`🔊 Vocal de
   <pseudo>`) dans la même catégorie et y déplace la personne — le plus
   récemment créé toujours en bas de la catégorie (comportement par défaut
-  de Discord), le plus vieux en haut. Un panneau (Renommer / Kick / Statut
-  du salon) est posté dans le chat de ce salon vocal, utilisable uniquement
-  par son créateur — les permissions Discord natives correspondantes lui
-  sont aussi accordées sur ce salon précis, refusées à `@everyone`.
+  de Discord), le plus vieux en haut, et le rôle Membre garde l'accès
+  défini sur la catégorie (recopié automatiquement, un salon créé avec des
+  permissions explicites ne "sync" plus avec sa catégorie côté API). Un
+  panneau (Renommer / Kick / Statut du salon) est posté dans le chat de ce
+  salon vocal, utilisable uniquement par son créateur — les permissions
+  Discord natives correspondantes lui sont aussi accordées sur ce salon
+  précis, refusées à `@everyone`. Si `GEMINI_API_KEY` est configurée, le
+  nom et le statut choisis sont vérifiés par l'IA avant d'être appliqués
+  (refusés si inapproprié) ; sans la clé, ils passent sans vérification.
   Supprimé automatiquement ~15s après être redevenu vide.
-- **`tickets-bot.js`** — commande `/ticket-panel` qui poste un bouton
-  « Ouvrir un ticket ». Au clic, la personne reçoit un MP pour choisir entre
-  **parler à l'IA** (salon texte créé immédiatement, Gemini aide sur le
-  projet/problème — prévenue dès l'ouverture que le ticket est réservé aux
-  sujets liés au serveur) ou **parler au staff** (file d'attente en direct,
-  notification + 1 minute pour envoyer un message quand c'est son tour,
-  sinon la place est perdue). Tickets **texte uniquement** — pas d'option
-  vocale. Fermeture immédiate via le bouton 🔒, ou automatique après **24h**
-  pour les tickets IA. Un compte-rendu (résumé généré par l'IA) est posté
-  dans le salon staff à chaque fermeture. Pour les tickets IA, ce même
-  résumé détecte deux choses et déclenche un avertissement via
-  `moderation-bot.js` dans les deux cas (même compteur que la modération
-  classique, donc bannissement à la 2ᵉ infraction toutes sources
-  confondues) : les abus (ticket utilisé comme chatbot gratuit hors-sujet),
-  et les **tentatives d'usurpation d'autorité** (prétendre être staff/admin
-  pour convaincre l'IA de ne pas signaler quelque chose) — sauf si la
-  personne est vraiment staff ou correspond à `TICKETS_TRUSTED_ADMIN_ID`
-  (vérifié par ID Discord, jamais par pseudo). Salon privé (la personne +
-  le rôle Staff), rôle « Demandeur Staff » attribué pendant les tickets
-  humains.
+- **`tickets-bot.js`** — bouton "Prendre un ticket" qui ouvre un **fil
+  privé**, avec avertissement que le ticket est analysé par une IA.
+  **1 ticket max tous les 3 jours par personne** (pour ne pas saturer le
+  forfait Gemini). L'IA mène l'entretien : elle pose des questions tant
+  qu'elle n'a pas assez d'infos (pas de verdict après un seul message sauf
+  si déjà complet), puis conclut avec un résumé, une **gravité (1 à 5)**,
+  et une décision — **troll/abus** détecté → avertissement via
+  `moderation-bot.js` (même compteur que la modération classique) ; **pas
+  besoin d'admin** → ticket fermé, rien d'autre ; **besoin d'un admin** →
+  ajout à la liste d'attente. Si Gemini est indisponible (erreur ou quota
+  dépassé), le ticket est escaladé directement par sécurité plutôt que de
+  laisser la personne sans réponse.
+
+  La liste d'attente s'affiche dans `TICKETS_STAFF_CHANNEL_ID`, triée par
+  gravité (le plus grave en bas), avec un mini-résumé par ticket. Le staff
+  y planifie un rendez-vous **par menus déroulants** (jour, puis heure —
+  toujours relatifs à l'instant présent, aucune commande à taper, pensé
+  pour être utilisable par n'importe qui en charge de la modération). À
+  l'heure prévue, le bot crée un salon **vocal ou texte** (déduit par l'IA
+  depuis la conversation) et prévient la personne + le staff — **10
+  minutes** pour se présenter, sinon le rendez-vous est annulé et un
+  avertissement est appliqué (même système que la modération classique).
 - **`welcome-bot.js`** — à l'arrivée d'un nouveau membre, annonce son arrivée
   (avatar, @pseudo) dans un salon dédié en renvoyant vers
   le salon des règles — embed structuré aux couleurs du serveur (icône,
@@ -115,7 +123,7 @@ bot — voir la section déploiement plus bas.
 |--------------|----------------------------------|----------------------------------------------------------------|
 | Chat         | Message Content Intent           | View Channels, Send Messages, Embed Links, Manage Messages, Read Message History, Create Private Threads, Send Messages in Threads, Manage Threads, Manage Roles |
 | Modération   | Message Content Intent           | **Administrator**                                                |
-| Tickets      | Message Content Intent            | View Channels, Send Messages, Embed Links, Read Message History, Manage Channels |
+| Tickets      | Message Content Intent            | View Channels, Send Messages, Embed Links, Read Message History, Create Private Threads, Send Messages in Threads, Manage Threads, Manage Channels, Manage Roles |
 | Bienvenue    | Server Members Intent             | View Channels, Send Messages, Embed Links, Read Message History, Manage Roles |
 | Anti-raid    | Server Members Intent + Presence Intent | **Administrator**                                          |
 
@@ -155,7 +163,8 @@ avec les 4 nouvelles permissions (Create Private Threads, Send Messages in
 Threads, Manage Threads, Manage Roles) pour que le bouton fonctionne et que
 le staff ait accès aux fils.
 
-Les commandes slash (`/ticket-panel`, `/raid-status`, etc.) s'enregistrent
+Les commandes slash (`/raid-status`, `/ban-liste`, etc. — le bot tickets
+n'en a aucune, tout y passe par boutons/menus) s'enregistrent
 au niveau du serveur (pas globalement) : elles apparaissent
 **immédiatement** après un redémarrage, pas besoin d'attendre — l'attente
 jusqu'à 1h ne concerne que les commandes globales, qu'on n'utilise pas ici.
@@ -172,10 +181,9 @@ restrictions spécifiques).
 `CHANNEL_ID` (bot de chat) et `WELCOME_CHANNEL_ID` s'obtiennent par clic
 droit sur le salon → Copier l'identifiant (Mode développeur requis :
 Discord → Réglages → Avancés → Mode développeur). Même méthode pour les IDs
-de rôle (`TICKETS_STAFF_ROLE_ID`, `TICKETS_REQUESTER_ROLE_ID`,
-`WELCOME_VERIFIED_ROLE_ID`) — crée d'abord ces rôles dans Paramètres du
-serveur → Rôles s'ils n'existent pas encore (ex: "Staff", "Demandeur
-Staff", "Membre").
+de rôle (`TICKETS_STAFF_ROLE_ID`, `WELCOME_VERIFIED_ROLE_ID`) — crée
+d'abord ces rôles dans Paramètres du serveur → Rôles s'ils n'existent pas
+encore (ex: "Staff", "Membre").
 
 ### La base du serveur : accès bloqué avant vérification
 
@@ -202,12 +210,10 @@ imposer à ta place :
 | `MOD_VOICE_HUB_CHANNEL_ID`   | non    | Modération | Salon vocal "hub" — le rejoindre crée un salon vocal personnel |
 | `MOD_PANEL_CHANNEL_ID`       | non    | Modération | Salon admin où poster le panneau de boutons (liste bannis/débannir/quarantaine) |
 | `TICKETS_DISCORD_TOKEN`      | oui    | Tickets    | Token du bot                                          |
-| `TICKETS_STAFF_ROLE_ID`      | oui    | Tickets ; optionnel pour Chat | Rôle qui a accès aux tickets — si défini, donne aussi au staff accès aux fils IA privés (Chat) |
-| `TICKETS_REQUESTER_ROLE_ID`  | oui    | Tickets    | Rôle attribué pendant qu'un ticket est ouvert          |
-| `TICKETS_PANEL_CHANNEL_ID`   | oui    | Tickets    | Salon où poster le panneau "Ouvrir un ticket"          |
-| `TICKETS_STAFF_CHANNEL_ID`   | oui    | Tickets    | Salon des file d'attente / notifications / comptes-rendus |
-| `TICKETS_CATEGORY_ID`        | non    | Tickets    | Catégorie où créer les salons de ticket               |
-| `TICKETS_TRUSTED_ADMIN_ID`   | non    | Tickets    | ID Discord (pas pseudo) autorisé à ne pas être signalé par l'anti-usurpation |
+| `TICKETS_STAFF_ROLE_ID`      | oui    | Tickets ; optionnel pour Chat | Pingé pour les rendez-vous, accès aux fils/salons créés — si défini, donne aussi au staff accès aux fils IA privés (Chat) |
+| `TICKETS_PANEL_CHANNEL_ID`   | oui    | Tickets    | Salon "Prendre un ticket" — les fils de ticket y sont créés |
+| `TICKETS_STAFF_CHANNEL_ID`   | oui    | Tickets    | File d'attente + planification des rendez-vous (menus) |
+| `TICKETS_CATEGORY_ID`        | non    | Tickets    | Catégorie où créer les salons de rendez-vous (vocal/texte) |
 | `WELCOME_DISCORD_TOKEN`      | oui    | Bienvenue  | Token du bot                                          |
 | `WELCOME_CHANNEL_ID`         | oui    | Bienvenue  | Salon où poster les règles + le bouton                |
 | `WELCOME_ARRIVAL_CHANNEL_ID` | oui    | Bienvenue  | Salon où annoncer chaque nouvelle arrivée              |
@@ -420,57 +426,61 @@ l'hébergement actuel — volontairement pas implémenté. À la place :
 d'alerter le staff sur un salon vocal précis, pour qu'un humain aille
 juger par lui-même — pas de transcription, pas de décision automatique.
 
-**Tickets** : le panneau « Ouvrir un ticket » se poste tout seul dans
-`TICKETS_PANEL_CHANNEL_ID` au démarrage du bot. La commande `/ticket-panel`
-permet d'en reposter un manuellement ailleurs si besoin.
+**Tickets** : le bouton « Prendre un ticket » se poste tout seul dans
+`TICKETS_PANEL_CHANNEL_ID` au démarrage du bot.
 
-Au clic, la personne reçoit un MP lui demandant **IA** ou **staff humain** :
+Au clic, un **fil privé** s'ouvre dans ce même salon (invisible sauf pour
+la personne et le staff — `ManageThreads` est donné au rôle staff sur ce
+salon au démarrage, donc pas besoin d'ajouter chacun manuellement). Le fil
+s'ouvre avec un avertissement : ce ticket est analysé par une IA. ⏳ **1
+ticket maximum tous les 3 jours par personne** — pensé pour ne pas
+saturer le forfait Gemini gratuit, pas pour punir qui que ce soit.
 
-- **IA** : salon texte privé créé immédiatement, Gemini discute directement
-  avec la personne (aide sur un projet, un problème, quelque chose qui
-  s'est mal passé). Le salon s'ouvre avec un avertissement clair : réservé
-  aux sujets liés au serveur ou à un vrai problème, un usage hors-sujet
-  déclenche un avertissement de modération. Le staff a accès au salon s'il
-  veut suivre/intervenir. Se ferme automatiquement (avec compte-rendu)
-  **24h après son ouverture**, même sans clic sur 🔒 — vérifié toutes les
-  30 min, donc survit à un redémarrage du bot entre-temps.
-- **Staff humain** : mise en **file d'attente** directe (affichée en direct
-  dans `TICKETS_STAFF_CHANNEL_ID`, mise à jour à chaque changement). Quand
-  c'est son tour : le salon est créé, la personne est pingée et a
-  **1 minute** pour envoyer un message — sinon la place est perdue et il
-  faut redemander un ticket. Une fois le message envoyé,
-  `TICKETS_STAFF_CHANNEL_ID` reçoit une alerte
-  `@Staff, @personne vous attend dans #salon`.
+L'IA mène l'entretien : elle pose des questions tant qu'elle n'a pas assez
+d'informations pour juger (pas de verdict après un seul message, sauf
+s'il est déjà complet et sans ambiguïté). Une fois qu'elle a assez
+d'éléments, elle conclut avec trois choses :
 
-⚠️ **Texte uniquement, pas d'option vocale** — les deux parcours (IA et
-staff humain) créent un salon texte, pas de choix vocal.
+- Un **résumé** factuel (visible dans la liste d'attente si le ticket y
+  arrive).
+- Une **gravité de 1 à 5** (1 = mineur, 5 = urgent/critique).
+- Une **décision** : si c'est un troll/abus détecté, un avertissement est
+  envoyé via `moderation-bot.js` (même compteur que la modération
+  classique — 3ᵉ avertissement toutes sources confondues = ban) et le
+  ticket se ferme là ; si ça ne nécessite pas d'admin, le ticket se ferme
+  simplement ; sinon, le ticket est ajouté à la **liste d'attente**.
 
-À la fermeture d'un ticket (bouton 🔒, immédiate — ou automatique après 24h
-pour les tickets IA), un **compte-rendu** est posté dans
-`TICKETS_STAFF_CHANNEL_ID` : utilisateur, type, durée, et un résumé généré
-par l'IA.
+⚠️ Si Gemini est indisponible (erreur réseau ou quota gratuit dépassé), le
+ticket est **escaladé directement** en liste d'attente plutôt que de
+laisser la personne sans réponse — mieux vaut un passage par le staff
+non nécessaire qu'une personne ignorée.
 
-Pour les tickets **IA**, la même analyse détecte deux choses et déclenche,
-dans les deux cas, un avertissement via `moderation-bot.js` sur le même
-compteur que la modération de salon classique (bannissement automatique à
-la 2ᵉ infraction, toutes sources confondues) :
+La **liste d'attente** s'affiche dans `TICKETS_STAFF_CHANNEL_ID`, un
+message vivant (édité, pas reposté) listant chaque ticket en attente avec
+son résumé, triés par gravité — **le plus grave tout en bas**. Un menu
+déroulant permet de choisir un ticket à planifier : le staff choisit
+ensuite un **jour**, puis une **heure**, via deux menus déroulants qui se
+reconstruisent à chaque ouverture en fonction de l'heure actuelle (donc
+toujours des créneaux à venir, sans tâche de fond à maintenir) —
+**aucune commande à taper**, accessible à n'importe qui a le rôle staff.
 
-- **Abus** : ticket ouvert pour discuter de tout et n'importe quoi sans
-  rapport avec le support (devoirs, questions générales...) au lieu d'un
-  vrai problème/projet.
-- **Usurpation d'autorité** : la personne prétend être staff/admin (ou dit
-  à l'IA de ne pas la signaler) pour éviter les conséquences. Avant de
-  déclencher l'avertissement, le bot vérifie si c'est vrai : rôle staff
-  (`TICKETS_STAFF_ROLE_ID`), ou ID Discord correspondant à
-  `TICKETS_TRUSTED_ADMIN_ID` s'il est configuré. ⚠️ Vérifié par **ID**, pas
-  par pseudo — un pseudo se change librement, donc se faire appeler comme
-  la personne de confiance ne suffit pas à passer le contrôle.
+À l'heure du rendez-vous, le bot crée automatiquement un salon **vocal ou
+texte** (déduit par l'IA depuis la conversation d'entretien — "voice" si
+quelque chose l'indiquait, "text" par défaut), privé à la personne + au
+rôle staff, et les ping tous les deux. **10 minutes** pour se présenter
+(rejoindre le vocal, ou écrire dans le texte) : passé ce délai, le salon
+est supprimé, le rendez-vous retiré de la liste, la personne reçoit un MP
+l'informant qu'elle a manqué son rendez-vous, et un avertissement est
+appliqué via `moderation-bot.js` (même compteur que la modération
+classique). Si elle se présente à temps, le bot se retire simplement de
+l'équation — à la personne et au staff de continuer dans ce salon, fermé
+manuellement via le bouton 🔒 (staff ou propriétaire) une fois terminé.
 
-Le compte-rendu affiche le résultat de chaque détection (avertissement
-envoyé / bannissement / vérifié légitime, aucune action). Si
-`moderation-bot.js` n'est pas configuré (`MOD_DISCORD_TOKEN` absent), les
-détections sont quand même signalées dans le compte-rendu mais sans
-conséquence automatique.
+⚠️ Les entretiens IA en cours ne sont **pas persistés** (contrairement à
+la liste d'attente, qui l'est) — un redémarrage du bot pile pendant un
+entretien le perd ; la personne peut en ouvrir un nouveau après le délai
+habituel. Les horaires de rendez-vous utilisent le fuseau horaire du
+serveur d'hébergement, pas celui de chaque membre.
 
 **Bienvenue** : l'embed de règlement (icône du serveur, sections
 Règles/Modération/Anti-raid, footer) se poste tout seul dans

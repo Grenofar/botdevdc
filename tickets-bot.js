@@ -9,60 +9,84 @@ const {
   ButtonBuilder,
   ButtonStyle,
   EmbedBuilder,
+  StringSelectMenuBuilder,
 } = require("discord.js");
 const { requireEnv } = require("./env");
 const { loadJSON, saveJSON } = require("./store");
 const { GeminiClient } = require("./gemini");
 
-const TICKETS_FILE = "tickets-state.json";
+const STATE_FILE = "tickets-state.json";
 const QUEUE_FILE = "tickets-queue.json";
-const OPEN_BUTTON_ID = "ticket_open";
-const CLOSE_BUTTON_ID = "ticket_close";
-const MODE_AI_ID = "ticket_mode_ai";
-const MODE_HUMAN_ID = "ticket_mode_human";
-const HUMAN_JOIN_TIMEOUT_MS = 60_000;
-const MAX_AI_HISTORY = 40;
-const DISCORD_MESSAGE_LIMIT = 2000;
+const COOLDOWN_FILE = "tickets-cooldown.json";
+
+const OPEN_BUTTON_ID = "tickets_open";
+const CLOSE_MEETING_ID = "tickets_close_meeting";
+const RDV_PICK_ID = "tickets_rdv_pick";
+const RDV_DAY_PREFIX = "tickets_rdv_day";
+const RDV_HOUR_PREFIX = "tickets_rdv_hour";
+
 const PANEL_TITLE = "🎫 Support";
-const QUEUE_TITLE = "📋 File d'attente — staff humain";
-const AI_TICKET_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-const AI_TICKET_EXPIRY_CHECK_INTERVAL_MS = 30 * 60 * 1000;
+const QUEUE_TITLE = "📋 File d'attente — tickets";
+const DISCORD_MESSAGE_LIMIT = 2000;
+const MAX_INTAKE_HISTORY = 30;
+const TICKET_COOLDOWN_MS = 3 * 24 * 60 * 60 * 1000; // 3 jours, pour ne pas saturer le forfait Gemini
+const APPOINTMENT_CHECK_INTERVAL_MS = 60 * 1000;
+const APPOINTMENT_JOIN_TIMEOUT_MS = 10 * 60 * 1000;
+const RDV_DAYS_AHEAD = 6; // propose aujourd'hui + 6 jours
+const RDV_HOUR_START = 9;
+const RDV_HOUR_END = 23;
 
 function buildPanelMessage() {
   const embed = new EmbedBuilder()
     .setTitle(PANEL_TITLE)
     .setDescription(
-      "Clique sur le bouton ci-dessous pour ouvrir un ticket privé. Tu recevras un MP " +
-        "pour choisir entre parler à l'IA (immédiat) ou à un membre du staff (file d'attente, " +
-        "peut prendre des heures à des jours)."
+      "Clique ci-dessous pour prendre un ticket. Un fil privé s'ouvre, et une IA te pose " +
+        "quelques questions pour comprendre ta situation avant de juger si un admin doit " +
+        "intervenir.\n\n⚠️ **Ce ticket est analysé par une IA.**\n⏳ Limite : 1 ticket tous les " +
+        "3 jours par personne."
     );
   const row = new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId(OPEN_BUTTON_ID)
-      .setLabel("Ouvrir un ticket")
-      .setEmoji("🎫")
-      .setStyle(ButtonStyle.Primary)
+    new ButtonBuilder().setCustomId(OPEN_BUTTON_ID).setLabel("Prendre un ticket").setEmoji("🎫").setStyle(ButtonStyle.Primary)
   );
   return { embeds: [embed], components: [row] };
 }
 
-async function postPanelIfMissing(channel) {
-  const recent = await channel.messages.fetch({ limit: 100 }).catch(() => null);
-  const alreadyPosted = recent?.some(
-    (m) => m.author.id === channel.client.user.id && m.embeds.some((e) => e.title === PANEL_TITLE)
-  );
-  if (alreadyPosted) return;
-  await channel.send(buildPanelMessage()).catch((err) => {
-    console.error("[tickets] Impossible de poster le panneau automatique :", err);
-  });
+// Jours proposés pour le RDV : toujours relatifs à "maintenant" au moment où
+// le menu est construit (pas un message statique édité périodiquement) —
+// ça suffit à donner des créneaux toujours à jour sans tâche de fond.
+function buildDayOptions() {
+  const now = new Date();
+  const options = [];
+  for (let i = 0; i <= RDV_DAYS_AHEAD; i++) {
+    const d = new Date(now);
+    d.setDate(d.getDate() + i);
+    const iso = d.toISOString().slice(0, 10);
+    const label =
+      i === 0 ? "Aujourd'hui" : i === 1 ? "Demain" : d.toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long" });
+    options.push({ label: label.slice(0, 100), value: iso });
+  }
+  return options;
+}
+
+function buildHourOptions(dayISO) {
+  const now = new Date();
+  const isToday = dayISO === now.toISOString().slice(0, 10);
+  const options = [];
+  for (let h = RDV_HOUR_START; h <= RDV_HOUR_END; h++) {
+    if (isToday && h <= now.getHours()) continue;
+    options.push({ label: `${h}h00`, value: String(h) });
+  }
+  if (options.length === 0) {
+    options.push({ label: "Aucun créneau restant ce jour-là", value: "none" });
+  }
+  return options.slice(0, 25);
 }
 
 function startTicketsBot(modBot) {
-  let discordToken, staffRoleId, requesterRoleId, panelChannelId, staffChannelId, geminiApiKey;
+  let discordToken, staffRoleId, panelChannelId, staffChannelId, geminiApiKey;
   try {
     discordToken = requireEnv("TICKETS_DISCORD_TOKEN");
     staffRoleId = requireEnv("TICKETS_STAFF_ROLE_ID");
-    requesterRoleId = requireEnv("TICKETS_REQUESTER_ROLE_ID");
     panelChannelId = requireEnv("TICKETS_PANEL_CHANNEL_ID");
     staffChannelId = requireEnv("TICKETS_STAFF_CHANNEL_ID");
     geminiApiKey = requireEnv("GEMINI_API_KEY");
@@ -71,630 +95,526 @@ function startTicketsBot(modBot) {
     return;
   }
   const categoryId = process.env.TICKETS_CATEGORY_ID || null;
-  // ID Discord (pas pseudo — un pseudo se change, un ID non) d'une personne
-  // de confiance absolue qui peut légitimement dire à l'IA "ne signale pas
-  // ça" sans déclencher l'anti-usurpation ci-dessous. Optionnel : sans
-  // cette variable, seul le rôle staff (TICKETS_STAFF_ROLE_ID) est reconnu.
-  const trustedAdminId = process.env.TICKETS_TRUSTED_ADMIN_ID || null;
   const geminiModel = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
   const gemini = new GeminiClient(geminiApiKey, geminiModel);
 
-  /** @type {Map<string, {userId: string, username: string, kind: "ai"|"human", openedAt: number}>} */
-  const ticketsByChannel = new Map(Object.entries(loadJSON(TICKETS_FILE, {})));
-  /** @type {Map<string, {role: "user"|"model", text: string}[]>} historique IA, non persisté */
-  const aiHistoryByChannel = new Map();
+  // Fils de ticket en cours d'entretien avec l'IA — non persisté (comme
+  // l'historique IA de l'ancien système) : un ticket en plein entretien
+  // perdu au redémarrage est un cas limite acceptable, contrairement à la
+  // liste d'attente ci-dessous qui, elle, doit survivre.
+  /** @type {Map<string, {userId: string, username: string, history: {role: "user"|"model", text: string}[]}>} */
+  const intakeByThread = new Map();
 
-  // Persistée : sur ce plan d'hébergement un redémarrage/redéploiement est
-  // courant (voir doc de déploiement), et sans ça les gens en attente
-  // perdaient leur place silencieusement à chaque restart, sans être
-  // prévenus qu'il fallait redemander un ticket.
-  const queueState = loadJSON(QUEUE_FILE, { queue: [], queueMessageId: null });
-  /** @type {{userId: string, username: string}[]} */
-  const humanQueue = queueState.queue;
-  let queueBusy = false;
-
-  function persistTickets() {
-    saveJSON(TICKETS_FILE, Object.fromEntries(ticketsByChannel));
+  const ticketsState = loadJSON(STATE_FILE, { panelMessageId: null, queueMessageId: null });
+  function persistTicketsState() {
+    saveJSON(STATE_FILE, ticketsState);
   }
 
-  function persistQueueState() {
-    saveJSON(QUEUE_FILE, queueState);
+  /** @type {{ticketId: string, userId: string, username: string, summary: string, severity: number, preferredMode: "voice"|"text", createdAt: number, scheduledAt: number|null, meetingChannelId: string|null, awaitingJoinSince: number|null}[]} */
+  let queueEntries = loadJSON(QUEUE_FILE, []);
+  function persistQueue() {
+    saveJSON(QUEUE_FILE, queueEntries);
+  }
+  function removeFromQueue(ticketId) {
+    queueEntries = queueEntries.filter((e) => e.ticketId !== ticketId);
+    persistQueue();
   }
 
-  function findOpenChannelForUser(userId) {
-    for (const [channelId, info] of ticketsByChannel) {
-      if (info.userId === userId) return channelId;
-    }
-    return null;
+  const cooldownByUser = new Map(Object.entries(loadJSON(COOLDOWN_FILE, {})));
+  function persistCooldown() {
+    saveJSON(COOLDOWN_FILE, Object.fromEntries(cooldownByUser));
+  }
+  function remainingCooldownMs(userId) {
+    const last = cooldownByUser.get(userId);
+    if (!last) return 0;
+    return Math.max(0, TICKET_COOLDOWN_MS - (Date.now() - last));
   }
 
   function isUserBusy(userId) {
-    return Boolean(findOpenChannelForUser(userId)) || humanQueue.some((e) => e.userId === userId);
+    for (const intake of intakeByThread.values()) {
+      if (intake.userId === userId) return true;
+    }
+    return queueEntries.some((e) => e.userId === userId);
+  }
+
+  function isStaff(interaction) {
+    return Boolean(interaction.member?.roles.cache.has(staffRoleId));
   }
 
   const client = new Client({
-    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
+    intents: [
+      GatewayIntentBits.Guilds,
+      GatewayIntentBits.GuildMessages,
+      GatewayIntentBits.MessageContent,
+      GatewayIntentBits.GuildVoiceStates,
+    ],
   });
 
-  async function resolveStaffChannel() {
-    let channel = client.channels.cache.get(staffChannelId);
-    if (!channel) {
-      channel = await client.channels.fetch(staffChannelId).catch((err) => {
-        console.error(
-          `[tickets] Salon TICKETS_STAFF_CHANNEL_ID (${staffChannelId}) inaccessible : ${err.message} — ` +
-            "vérifie l'ID et que le rôle du bot a bien accès à ce salon (Voir le salon + Envoyer des messages)."
-        );
-        return null;
-      });
+  async function ensurePanelPosted(channel) {
+    if (ticketsState.panelMessageId) {
+      const existing = await channel.messages.fetch(ticketsState.panelMessageId).catch(() => null);
+      if (existing) return;
     }
-    return channel;
+    const sent = await channel.send(buildPanelMessage()).catch((err) => {
+      console.error("[tickets] Impossible de poster le panneau automatiquement :", err);
+      return null;
+    });
+    if (sent) {
+      ticketsState.panelMessageId = sent.id;
+      persistTicketsState();
+    }
   }
 
   function buildQueueMessage() {
     const embed = new EmbedBuilder().setTitle(QUEUE_TITLE);
-    if (humanQueue.length === 0) {
+    if (queueEntries.length === 0) {
       embed.setDescription("Personne en attente actuellement.");
-    } else {
-      embed.setDescription(humanQueue.map((e, i) => `${i + 1}. ${e.username}`).join("\n"));
+      return { embeds: [embed], components: [] };
     }
-    return { embeds: [embed] };
+
+    // Tri croissant par gravité : le plus grave (5) se retrouve en bas du
+    // message, le moins grave (1) en haut — demandé tel quel.
+    const sorted = [...queueEntries].sort((a, b) => a.severity - b.severity);
+    const lines = sorted.map((e) => {
+      const when = e.scheduledAt
+        ? `📅 ${new Date(e.scheduledAt).toLocaleString("fr-FR")}`
+        : e.meetingChannelId
+          ? `⏳ en attente dans <#${e.meetingChannelId}>`
+          : "pas encore planifié";
+      return `**${e.username}** — gravité **${e.severity}/5** — ${when}\n> ${e.summary}`;
+    });
+    embed.setDescription(lines.join("\n\n"));
+
+    const unscheduled = sorted.filter((e) => !e.scheduledAt && !e.meetingChannelId);
+    const components = [];
+    if (unscheduled.length > 0) {
+      components.push(
+        new ActionRowBuilder().addComponents(
+          new StringSelectMenuBuilder()
+            .setCustomId(RDV_PICK_ID)
+            .setPlaceholder("Planifier un rendez-vous pour...")
+            .addOptions(
+              unscheduled.slice(0, 25).map((e) => ({ label: `${e.username} (gravité ${e.severity})`.slice(0, 100), value: e.ticketId }))
+            )
+        )
+      );
+    }
+    return { embeds: [embed], components };
   }
 
-  // Édite le message existant via son ID persisté plutôt que de rescanner
-  // les derniers messages du salon à chaque changement — plus fiable (un
-  // salon staff actif peut faire sortir la file de la fenêtre de recherche)
-  // et évite un appel API de lecture à chaque rafraîchissement.
   async function refreshQueueDisplay() {
-    const staffChannel = await resolveStaffChannel();
+    const staffChannel =
+      client.channels.cache.get(staffChannelId) ??
+      (await client.channels.fetch(staffChannelId).catch((err) => {
+        console.error(`[tickets] Salon TICKETS_STAFF_CHANNEL_ID (${staffChannelId}) inaccessible : ${err.message}`);
+        return null;
+      }));
     if (!staffChannel) return;
 
     const payload = buildQueueMessage();
-
-    if (queueState.queueMessageId) {
-      const existing = await staffChannel.messages.fetch(queueState.queueMessageId).catch(() => null);
+    if (ticketsState.queueMessageId) {
+      const existing = await staffChannel.messages.fetch(ticketsState.queueMessageId).catch(() => null);
       if (existing) {
         await existing.edit(payload).catch(() => {});
         return;
       }
     }
-
     const sent = await staffChannel.send(payload).catch((err) => {
       console.error("[tickets] Échec envoi du message de file d'attente :", err);
       return null;
     });
     if (sent) {
-      queueState.queueMessageId = sent.id;
-      persistQueueState();
+      ticketsState.queueMessageId = sent.id;
+      persistTicketsState();
     }
   }
 
-  async function createTicketChannel(guild, user, kind) {
-    const accessPerms = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages];
+  async function createMeetingChannel(guild, entry) {
+    const isVoice = entry.preferredMode === "voice";
+    const accessPerms = isVoice
+      ? [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect, PermissionFlagsBits.SendMessages]
+      : [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory];
 
-    const namePrefix = kind === "ai" ? "ticket-ia-" : "ticket-";
-    const channel = await guild.channels.create({
-      name: `${namePrefix}${user.username}`.slice(0, 90),
-      type: ChannelType.GuildText,
-      parent: categoryId,
-      permissionOverwrites: [
-        { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
-        { id: user.id, allow: accessPerms },
-        { id: staffRoleId, allow: accessPerms },
-      ],
-    });
+    const channel = await guild.channels
+      .create({
+        name: `${isVoice ? "🔊" : "💬"}-rdv-${entry.username}`.slice(0, 90),
+        type: isVoice ? ChannelType.GuildVoice : ChannelType.GuildText,
+        parent: categoryId,
+        permissionOverwrites: [
+          { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
+          { id: entry.userId, allow: accessPerms },
+          { id: staffRoleId, allow: accessPerms },
+        ],
+      })
+      .catch((err) => {
+        console.error("[tickets] Échec création du salon de rendez-vous :", err);
+        return null;
+      });
+    if (!channel) return null;
 
-    ticketsByChannel.set(channel.id, {
-      userId: user.id,
-      username: user.tag ?? user.username,
-      kind,
-      openedAt: Date.now(),
-    });
-    persistTickets();
-
-    if (kind === "human") {
-      const member = await guild.members.fetch(user.id).catch(() => null);
-      await member?.roles.add(requesterRoleId).catch(() => {});
-    }
-
-    if (kind === "ai") {
-      aiHistoryByChannel.set(channel.id, []);
-    }
+    entry.meetingChannelId = channel.id;
+    entry.awaitingJoinSince = Date.now();
+    persistQueue();
 
     const closeRow = new ActionRowBuilder().addComponents(
-      new ButtonBuilder()
-        .setCustomId(CLOSE_BUTTON_ID)
-        .setLabel("Fermer le ticket")
-        .setEmoji("🔒")
-        .setStyle(ButtonStyle.Danger)
+      new ButtonBuilder().setCustomId(CLOSE_MEETING_ID).setLabel("Fermer").setEmoji("🔒").setStyle(ButtonStyle.Danger)
     );
-    const embed =
-      kind === "ai"
-        ? new EmbedBuilder()
-            .setTitle("🤖 Ticket IA")
-            .setDescription(
-              "Décris ton projet ou ce qui s'est mal passé, l'IA va t'aider. Le staff peut " +
-                "voir cette conversation à tout moment. Clique sur 🔒 pour fermer.\n\n" +
-                "⚠️ Ce ticket est réservé à des sujets liés au serveur ou à un vrai problème. " +
-                "L'utiliser comme chatbot gratuit pour autre chose (devoirs, questions générales, " +
-                "discussion sans rapport...) déclenche un avertissement de modération. Prétendre " +
-                "être staff/admin pour éviter d'être signalé ne fonctionne pas non plus — seul le " +
-                "vrai rôle staff est reconnu."
-            )
-        : new EmbedBuilder()
-            .setTitle("Nouveau ticket")
-            .setDescription("Décris ton problème, le staff te répondra ici. Clique sur 🔒 pour fermer.");
-
-    await channel.send({
-      content: kind === "ai" ? `${user}` : `${user} <@&${staffRoleId}>`,
-      embeds: [embed],
-      components: [closeRow],
-    });
+    await channel
+      .send({
+        content:
+          `<@${entry.userId}> <@&${staffRoleId}> C'est l'heure du rendez-vous ! Tu as **10 minutes** pour ` +
+          `${isVoice ? "rejoindre ce salon vocal" : "écrire ici"}, sinon le rendez-vous est annulé.`,
+        components: [closeRow],
+      })
+      .catch(() => {});
 
     return channel;
   }
 
-  async function generateAndPostReport(channel, info) {
-    const staffChannel = await resolveStaffChannel();
-    if (!staffChannel) return;
-
-    const durationMin = Math.max(1, Math.round((Date.now() - info.openedAt) / 60_000));
-    let summary;
-    let misuse = false;
-    let misuseReason = "";
-    let impersonationAttempt = false;
-    let impersonationReason = "";
-
-    const messages = await channel.messages.fetch({ limit: 100 }).catch(() => null);
-    const ordered = messages ? [...messages.values()].reverse() : [];
-    const transcriptLines = ordered
-      .filter((m) => m.content.trim())
-      .map((m) => `${m.author.bot ? "IA" : m.author.username}: ${m.content}`);
-
-    if (transcriptLines.length === 0) {
-      summary = "Aucun message échangé.";
-    } else if (info.kind === "ai") {
-      // Ticket IA : résumé + détection d'abus (utiliser le ticket comme
-      // chatbot gratuit sans rapport avec le support) + détection
-      // d'usurpation d'autorité, pour signalement au bot de modération.
-      const analysis = await gemini.analyzeTicketClosure(transcriptLines.join("\n")).catch(() => ({
-        summary: "Résumé indisponible (erreur IA).",
-        misuse: false,
-        misuseReason: "",
-        impersonationAttempt: false,
-        impersonationReason: "",
-      }));
-      summary = analysis.summary;
-      misuse = analysis.misuse;
-      misuseReason = analysis.misuseReason;
-      impersonationAttempt = analysis.impersonationAttempt;
-      impersonationReason = analysis.impersonationReason;
-    } else {
-      summary = await gemini
-        .summarizeTicket(transcriptLines.join("\n"))
-        .catch(() => "Résumé indisponible (erreur IA).");
-    }
-
-    const embed = new EmbedBuilder()
-      .setTitle("📄 Compte-rendu de ticket")
-      .addFields(
-        { name: "Utilisateur", value: info.username, inline: true },
-        { name: "Type", value: info.kind === "ai" ? "🤖 IA" : "🧑 Staff humain", inline: true },
-        { name: "Durée", value: `${durationMin} min`, inline: true },
-        { name: "Résumé", value: summary.slice(0, 1024) }
-      )
-      .setTimestamp();
-
-    if (misuse) {
-      if (modBot?.applyStrike) {
-        const outcome = await modBot
-          .applyStrike({
-            guildId: channel.guild.id,
-            userId: info.userId,
-            reason: `Abus du ticket IA support : ${misuseReason || "conversation hors-sujet"}`,
-          })
-          .catch((err) => {
-            console.error("[tickets] Échec application de l'avertissement modération :", err);
-            return null;
-          });
-
-        embed.addFields({
-          name: "⚠️ Abus détecté",
-          value: outcome
-            ? `${misuseReason || "Conversation hors-sujet."}\n` +
-              (outcome.banned
-                ? `→ Banni par la modération (${outcome.strikes}ᵉ infraction).`
-                : `→ Avertissement envoyé par la modération (${outcome.strikes}/${outcome.threshold}).`) +
-              (outcome.dmSent ? "" : " (MP fermés, non notifié directement)")
-            : `${misuseReason || "Conversation hors-sujet."}\n→ Impossible de contacter le bot de modération.`,
-        });
-      } else {
-        embed.addFields({
-          name: "⚠️ Abus détecté",
-          value: `${misuseReason || "Conversation hors-sujet."}\n→ Bot de modération indisponible, aucun avertissement appliqué.`,
-        });
-      }
-    }
-
-    if (impersonationAttempt) {
-      // Vérification par ID Discord (immuable), jamais par pseudo — un
-      // pseudo se change librement, un ID non.
-      const isTrustedAdmin = Boolean(trustedAdminId) && info.userId === trustedAdminId;
-      const member = await channel.guild.members.fetch(info.userId).catch(() => null);
-      const isStaff = Boolean(member?.roles.cache.has(staffRoleId));
-
-      if (isTrustedAdmin || isStaff) {
-        embed.addFields({
-          name: "ℹ️ Autorité mentionnée (vérifiée)",
-          value:
-            `${impersonationReason || "La personne a mentionné une autorité staff/admin."}\n` +
-            `→ Vérifié : ${info.username} est bien staff/admin, aucune action.`,
-        });
-      } else if (modBot?.applyStrike) {
-        const outcome = await modBot
-          .applyStrike({
-            guildId: channel.guild.id,
-            userId: info.userId,
-            reason: `Usurpation d'autorité dans un ticket IA : ${impersonationReason || "tentative de se faire passer pour du staff"}`,
-          })
-          .catch((err) => {
-            console.error("[tickets] Échec application de l'avertissement modération (usurpation) :", err);
-            return null;
-          });
-
-        embed.addFields({
-          name: "🚨 Usurpation d'autorité détectée",
-          value: outcome
-            ? `${impersonationReason || "Tentative de se faire passer pour du staff."}\n` +
-              (outcome.banned
-                ? `→ Banni par la modération (${outcome.strikes}ᵉ infraction).`
-                : `→ Avertissement envoyé par la modération (${outcome.strikes}/${outcome.threshold}).`) +
-              (outcome.dmSent ? "" : " (MP fermés, non notifié directement)")
-            : `${impersonationReason || "Tentative de se faire passer pour du staff."}\n→ Impossible de contacter le bot de modération.`,
-        });
-      } else {
-        embed.addFields({
-          name: "🚨 Usurpation d'autorité détectée",
-          value: `${impersonationReason || "Tentative de se faire passer pour du staff."}\n→ Bot de modération indisponible, aucun avertissement appliqué.`,
-        });
-      }
-    }
-
-    await staffChannel.send({ embeds: [embed] }).catch((err) => {
-      console.error("[tickets] Échec envoi du compte-rendu :", err);
-    });
+  async function handleMeetingJoined(entry) {
+    removeFromQueue(entry.ticketId);
+    await refreshQueueDisplay();
   }
 
-  async function closeTicket(channel, { skipReport = false } = {}) {
-    if (!channel) return;
-    const info = ticketsByChannel.get(channel.id);
-
-    if (info && !skipReport) {
-      await generateAndPostReport(channel, info).catch((err) => {
-        console.error("[tickets] Erreur génération du compte-rendu :", err);
-      });
-    }
-
-    if (info) {
-      ticketsByChannel.delete(channel.id);
-      persistTickets();
-      aiHistoryByChannel.delete(channel.id);
-      if (info.kind === "human") {
-        const member = await channel.guild.members.fetch(info.userId).catch(() => null);
-        await member?.roles.remove(requesterRoleId).catch(() => {});
-      }
-    }
-
-    await channel.delete().catch(() => {});
-  }
-
-  // Ferme automatiquement les tickets IA ouverts depuis plus de 24h — basé
-  // sur ticketsByChannel (persisté), donc ça survit à un redémarrage : pas
-  // besoin d'un setTimeout par ticket qui serait perdu au restart, une
-  // vérification périodique suffit et rattrape même les tickets ouverts
-  // avant que le bot n'ait redémarré.
-  async function closeExpiredAiTickets(guild) {
-    const now = Date.now();
-    const expired = [...ticketsByChannel].filter(
-      ([, info]) => info.kind === "ai" && now - info.openedAt >= AI_TICKET_MAX_AGE_MS
-    );
-
-    for (const [channelId] of expired) {
-      const channel =
-        guild.channels.cache.get(channelId) ?? (await guild.channels.fetch(channelId).catch(() => null));
-      if (!channel) {
-        // Salon déjà supprimé manuellement : on nettoie juste l'entrée.
-        ticketsByChannel.delete(channelId);
-        persistTickets();
-        continue;
-      }
-      await channel
-        .send("⏳ Ce ticket est fermé automatiquement après 24h. Ouvre un nouveau ticket si tu as encore besoin d'aide.")
-        .catch(() => {});
-      await closeTicket(channel).catch((err) => {
-        console.error("[tickets] Erreur fermeture automatique (24h) :", err);
-      });
-    }
-  }
-
-  // Attend que la personne envoie un message dans le salon, dans le délai
-  // imparti. Résout true si elle a rejoint, false sinon.
-  function waitForJoin(channel, entry, timeoutMs) {
-    return new Promise((resolve) => {
-      let settled = false;
-      const finish = (result) => {
-        if (settled) return;
-        settled = true;
-        client.off("messageCreate", onMessage);
-        clearTimeout(timer);
-        resolve(result);
-      };
-
-      const onMessage = (msg) => {
-        if (msg.channelId === channel.id && msg.author.id === entry.userId) {
-          finish(true);
-        }
-      };
-
-      client.on("messageCreate", onMessage);
-      const timer = setTimeout(() => finish(false), timeoutMs);
-    });
-  }
-
-  async function processQueueIfIdle(guild) {
-    if (queueBusy || humanQueue.length === 0) return;
-    queueBusy = true;
-
-    const entry = humanQueue.shift();
-    persistQueueState();
+  async function cancelMissedAppointment(guild, entry) {
+    const channel =
+      guild.channels.cache.get(entry.meetingChannelId) ?? (await guild.channels.fetch(entry.meetingChannelId).catch(() => null));
+    await channel?.delete().catch(() => {});
+    removeFromQueue(entry.ticketId);
     await refreshQueueDisplay();
 
-    const member = await guild.members.fetch(entry.userId).catch(() => null);
-    if (!member) {
-      queueBusy = false;
-      await processQueueIfIdle(guild);
-      return;
-    }
-
-    const channel = await createTicketChannel(guild, member.user, "human").catch((err) => {
-      console.error("[tickets] Erreur création salon (file d'attente) :", err);
-      return null;
-    });
-
-    if (!channel) {
-      queueBusy = false;
-      await processQueueIfIdle(guild);
-      return;
-    }
-
-    await channel
-      .send(
-        `${member} 🔔 C'est ton tour ! Tu as **1 minute** pour envoyer un message ici, ` +
-          "sinon ta place est perdue (il faudra redemander un ticket)."
+    const user = await client.users.fetch(entry.userId).catch(() => null);
+    await user
+      ?.send(
+        `⏳ Tu as manqué ton rendez-vous de ticket sur **${guild.name}** — il a été annulé. ` +
+          "Tu pourras reprendre un ticket après le délai habituel."
       )
       .catch(() => {});
 
-    const joined = await waitForJoin(channel, entry, HUMAN_JOIN_TIMEOUT_MS);
-
-    if (joined) {
-      const staffChannel = await resolveStaffChannel();
-      await staffChannel?.send(`<@&${staffRoleId}> ${member} vous attend dans ${channel}.`).catch(() => {});
-    } else {
-      await channel.send(`${member} n'a pas rejoint à temps, ticket annulé.`).catch(() => {});
-      await closeTicket(channel, { skipReport: true });
+    if (modBot?.applyStrike) {
+      await modBot
+        .applyStrike({
+          guildId: guild.id,
+          userId: entry.userId,
+          reason: "Rendez-vous de ticket manqué (absence dans les 10 minutes).",
+        })
+        .catch((err) => console.error("[tickets] Échec avertissement (rdv manqué) :", err));
     }
+  }
 
-    await refreshQueueDisplay();
-    queueBusy = false;
-    await processQueueIfIdle(guild);
+  // Vérifie toutes les minutes : crée le salon de rendez-vous à l'heure
+  // prévue, et annule ceux où personne ne s'est présenté dans les 10 min.
+  // Basé sur l'état persisté (queueEntries), pas un setTimeout par ticket —
+  // survit à un redémarrage pile pendant l'attente.
+  async function checkSchedule(guild) {
+    const now = Date.now();
+    for (const entry of [...queueEntries]) {
+      if (entry.scheduledAt && !entry.meetingChannelId && now >= entry.scheduledAt) {
+        await createMeetingChannel(guild, entry);
+        await refreshQueueDisplay();
+        continue;
+      }
+      if (entry.meetingChannelId && entry.awaitingJoinSince && now - entry.awaitingJoinSince >= APPOINTMENT_JOIN_TIMEOUT_MS) {
+        await cancelMissedAppointment(guild, entry);
+      }
+    }
   }
 
   client.once("clientReady", async () => {
     console.log(`[tickets] Connecté en tant que ${client.user.tag}`);
-    // Commande de guilde (serveur) plutôt que globale : apparaît
-    // instantanément au lieu de mettre jusqu'à 1h à se propager.
-    const commandTarget = client.guilds.cache.first()?.commands ?? client.application.commands;
-    await commandTarget
-      .create({
-        name: "ticket-panel",
-        description: "Poste (ou reposte) le panneau « Ouvrir un ticket » dans ce salon",
-      })
-      .catch((err) => {
-        console.error('[tickets] Échec enregistrement de la commande "ticket-panel" :', err);
-      });
 
     const panelChannel =
       client.channels.cache.get(panelChannelId) ?? (await client.channels.fetch(panelChannelId).catch(() => null));
     if (panelChannel) {
-      await postPanelIfMissing(panelChannel);
+      await ensurePanelPosted(panelChannel);
+      // Donne au staff l'accès à tous les fils de ce salon (y compris
+      // privés) sans avoir à être ajouté individuellement à chacun — même
+      // pattern que chat-bot.js pour ses fils privés.
+      await panelChannel.permissionOverwrites.edit(staffRoleId, { ManageThreads: true }).catch((err) => {
+        console.error("[tickets] Échec attribution accès staff aux fils (permission Gérer les rôles manquante ?) :", err.message);
+      });
     } else {
       console.error(`[tickets] Salon TICKETS_PANEL_CHANNEL_ID (${panelChannelId}) introuvable.`);
     }
 
-    // Vérifie que les tickets sauvegardés existent toujours (un salon a pu
-    // être supprimé manuellement pendant que le bot était hors ligne).
-    let prunedAny = false;
-    for (const [channelId] of [...ticketsByChannel]) {
-      const channel = await client.channels.fetch(channelId).catch(() => null);
-      if (!channel) {
-        ticketsByChannel.delete(channelId);
-        prunedAny = true;
-      }
-    }
-    if (prunedAny) persistTickets();
-    console.log(`[tickets] ${ticketsByChannel.size} ticket(s) ouvert(s) restauré(s) depuis la sauvegarde.`);
-
     await refreshQueueDisplay();
 
-    // Reprend la file d'attente après un redémarrage — sans ça, les gens
-    // déjà en attente restaient bloqués indéfiniment sans le savoir.
     const guild = client.guilds.cache.first();
-    if (guild && humanQueue.length > 0) {
-      console.log(`[tickets] ${humanQueue.length} personne(s) en file d'attente restaurée(s), reprise du traitement.`);
-      processQueueIfIdle(guild).catch((err) => console.error("[tickets] Erreur reprise file d'attente :", err));
-    }
-
     if (guild) {
-      closeExpiredAiTickets(guild).catch((err) => console.error("[tickets] Erreur fermeture auto (24h) :", err));
+      checkSchedule(guild).catch((err) => console.error("[tickets] Erreur vérification RDV :", err));
       setInterval(() => {
-        closeExpiredAiTickets(guild).catch((err) => console.error("[tickets] Erreur fermeture auto (24h) :", err));
-      }, AI_TICKET_EXPIRY_CHECK_INTERVAL_MS);
+        checkSchedule(guild).catch((err) => console.error("[tickets] Erreur vérification RDV :", err));
+      }, APPOINTMENT_CHECK_INTERVAL_MS);
     }
   });
 
   client.on("interactionCreate", async (interaction) => {
     try {
-      if (interaction.isChatInputCommand() && interaction.commandName === "ticket-panel") {
-        if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageChannels)) {
+      if (interaction.isButton() && interaction.customId === OPEN_BUTTON_ID) {
+        const remaining = remainingCooldownMs(interaction.user.id);
+        if (remaining > 0) {
+          const hours = Math.ceil(remaining / 3_600_000);
           await interaction.reply({
-            content: "Il te faut la permission Gérer les salons pour faire ça.",
+            content: `Tu as déjà pris un ticket récemment — réessaie dans environ ${hours}h.`,
             ephemeral: true,
           });
           return;
         }
-
-        await interaction.channel.send(buildPanelMessage());
-        await interaction.reply({ content: "Panneau posté.", ephemeral: true });
-        return;
-      }
-
-      if (!interaction.isButton()) return;
-
-      // --- Clic sur "Ouvrir un ticket" dans le salon du serveur ---
-      if (interaction.customId === OPEN_BUTTON_ID) {
         if (isUserBusy(interaction.user.id)) {
-          const existingChannelId = findOpenChannelForUser(interaction.user.id);
-          await interaction.reply({
-            content: existingChannelId
-              ? `Tu as déjà un ticket ouvert : <#${existingChannelId}>`
-              : "Tu es déjà dans la file d'attente.",
-            ephemeral: true,
-          });
+          await interaction.reply({ content: "Tu as déjà un ticket en cours ou en attente.", ephemeral: true });
           return;
         }
 
-        const modeRow = new ActionRowBuilder().addComponents(
-          new ButtonBuilder()
-            .setCustomId(`${MODE_AI_ID}:${interaction.guildId}`)
-            .setLabel("Parler à l'IA")
-            .setEmoji("🤖")
-            .setStyle(ButtonStyle.Primary),
-          new ButtonBuilder()
-            .setCustomId(`${MODE_HUMAN_ID}:${interaction.guildId}`)
-            .setLabel("Parler au staff")
-            .setEmoji("🧑")
-            .setStyle(ButtonStyle.Secondary)
-        );
-
-        try {
-          await interaction.user.send({
-            content:
-              "Tu veux parler à l'IA (immédiat) ou à un membre du staff (file d'attente, " +
-              "peut prendre des heures à des jours) ?",
-            components: [modeRow],
-          });
-          await interaction.reply({ content: "Je t'ai envoyé un MP 📩", ephemeral: true });
-        } catch {
-          await interaction.reply({
-            content:
-              "Je n'arrive pas à t'envoyer de MP — active les messages privés des membres du " +
-              "serveur dans tes réglages de confidentialité, puis réessaie.",
-            ephemeral: true,
-          });
-        }
-        return;
-      }
-
-      // --- Choix IA / Staff humain, reçu en DM ---
-      if (interaction.customId.startsWith(MODE_AI_ID) || interaction.customId.startsWith(MODE_HUMAN_ID)) {
-        const [baseId, guildId] = interaction.customId.split(":");
-        const guild = client.guilds.cache.get(guildId);
-        if (!guild) {
-          await interaction.update({ content: "Serveur introuvable, réessaie depuis le serveur.", components: [] });
-          return;
-        }
-
-        if (isUserBusy(interaction.user.id)) {
-          await interaction.update({ content: "Tu as déjà un ticket ouvert ou en attente.", components: [] });
-          return;
-        }
-
-        if (baseId === MODE_AI_ID) {
-          await interaction.update({ content: "Création de ton ticket IA...", components: [] });
-          const channel = await createTicketChannel(guild, interaction.user, "ai").catch((err) => {
-            console.error("[tickets] Erreur création salon IA :", err);
+        const thread = await interaction.channel.threads
+          .create({
+            name: `ticket-${interaction.user.username}`.slice(0, 90),
+            type: ChannelType.PrivateThread,
+            invitable: false,
+            reason: `Ticket ouvert par ${interaction.user.tag ?? interaction.user.username}`,
+          })
+          .catch((err) => {
+            console.error("[tickets] Échec création du fil de ticket :", err);
             return null;
           });
-          await interaction
-            .editReply(
-              channel
-                ? `Ticket créé : retourne sur le serveur, le salon **${channel.name}** t'attend.`
-                : "Une erreur est survenue, contacte le staff directement."
-            )
-            .catch(() => {});
+
+        if (!thread) {
+          await interaction.reply({ content: "Une erreur est survenue, réessaie plus tard.", ephemeral: true });
           return;
         }
 
-        // MODE_HUMAN_ID -> mise en file d'attente directe (texte uniquement)
-        humanQueue.push({ userId: interaction.user.id, username: interaction.user.tag ?? interaction.user.username });
-        persistQueueState();
+        await thread.members.add(interaction.user.id).catch(() => {});
+        cooldownByUser.set(interaction.user.id, Date.now());
+        persistCooldown();
+        intakeByThread.set(thread.id, {
+          userId: interaction.user.id,
+          username: interaction.user.tag ?? interaction.user.username,
+          history: [],
+        });
+
+        await thread
+          .send(
+            `${interaction.user} ⚠️ **Ce ticket est analysé par une IA.** Décris ta situation, elle va te poser ` +
+              "des questions pour tout comprendre avant de juger si un admin doit intervenir."
+          )
+          .catch(() => {});
+
+        await interaction.reply({ content: `Ton ticket est ouvert : ${thread}`, ephemeral: true });
+        return;
+      }
+
+      if (interaction.isStringSelectMenu() && interaction.customId === RDV_PICK_ID) {
+        if (!isStaff(interaction)) {
+          await interaction.reply({ content: "Réservé au staff.", ephemeral: true });
+          return;
+        }
+        const ticketId = interaction.values[0];
+        const entry = queueEntries.find((e) => e.ticketId === ticketId);
+        if (!entry) {
+          await interaction.reply({ content: "Ce ticket n'est plus dans la liste.", ephemeral: true });
+          return;
+        }
+        const daySelect = new StringSelectMenuBuilder()
+          .setCustomId(`${RDV_DAY_PREFIX}:${ticketId}`)
+          .setPlaceholder("Choisis un jour")
+          .addOptions(buildDayOptions());
+        await interaction.reply({
+          content: `Planification du rendez-vous pour **${entry.username}** — étape 1/2 : choisis un jour.`,
+          components: [new ActionRowBuilder().addComponents(daySelect)],
+          ephemeral: true,
+        });
+        return;
+      }
+
+      if (interaction.isStringSelectMenu() && interaction.customId.startsWith(`${RDV_DAY_PREFIX}:`)) {
+        if (!isStaff(interaction)) {
+          await interaction.reply({ content: "Réservé au staff.", ephemeral: true });
+          return;
+        }
+        const ticketId = interaction.customId.slice(RDV_DAY_PREFIX.length + 1);
+        const dayISO = interaction.values[0];
+        const hourSelect = new StringSelectMenuBuilder()
+          .setCustomId(`${RDV_HOUR_PREFIX}:${ticketId}:${dayISO}`)
+          .setPlaceholder("Choisis une heure")
+          .addOptions(buildHourOptions(dayISO));
+        await interaction.update({
+          content: `Planification du rendez-vous — étape 2/2 : choisis une heure (${dayISO}).`,
+          components: [new ActionRowBuilder().addComponents(hourSelect)],
+        });
+        return;
+      }
+
+      if (interaction.isStringSelectMenu() && interaction.customId.startsWith(`${RDV_HOUR_PREFIX}:`)) {
+        if (!isStaff(interaction)) {
+          await interaction.reply({ content: "Réservé au staff.", ephemeral: true });
+          return;
+        }
+        const [, ticketId, dayISO] = interaction.customId.split(":");
+        const hourValue = interaction.values[0];
+        if (hourValue === "none") {
+          await interaction.update({ content: "Aucun créneau ce jour-là, relance la planification.", components: [] });
+          return;
+        }
+
+        const entry = queueEntries.find((e) => e.ticketId === ticketId);
+        if (!entry) {
+          await interaction.update({ content: "Ce ticket n'est plus dans la liste.", components: [] });
+          return;
+        }
+
+        const scheduledDate = new Date(`${dayISO}T${hourValue.padStart(2, "0")}:00:00`);
+        entry.scheduledAt = scheduledDate.getTime();
+        persistQueue();
+        await refreshQueueDisplay();
 
         await interaction.update({
-          content:
-            `Tu es en position **${humanQueue.length}** dans la file d'attente du staff. ` +
-            "Ça peut prendre quelques heures à quelques jours — tu seras notifié·e ici quand ce sera ton tour, " +
-            "avec 1 minute pour envoyer un message.",
+          content: `✅ Rendez-vous fixé pour **${entry.username}** le ${scheduledDate.toLocaleString("fr-FR")}.`,
           components: [],
         });
 
-        await refreshQueueDisplay();
-        await processQueueIfIdle(guild);
+        const user = await client.users.fetch(entry.userId).catch(() => null);
+        await user
+          ?.send(
+            `📅 Ton rendez-vous de ticket sur **${interaction.guild.name}** est fixé au ` +
+              `**${scheduledDate.toLocaleString("fr-FR")}**. Un salon sera créé à ce moment-là, tu auras ` +
+              "10 minutes pour t'y présenter."
+          )
+          .catch(() => {});
         return;
       }
 
-      // --- Fermeture manuelle (salon texte) ---
-      if (interaction.customId === CLOSE_BUTTON_ID) {
-        await interaction.reply("🔒 Fermeture du ticket...");
-        await closeTicket(interaction.channel);
+      if (interaction.isButton() && interaction.customId === CLOSE_MEETING_ID) {
+        const entry = queueEntries.find((e) => e.meetingChannelId === interaction.channelId);
+        const allowed = (entry && entry.userId === interaction.user.id) || isStaff(interaction);
+        if (!allowed) {
+          await interaction.reply({ content: "Tu ne peux pas fermer ce salon.", ephemeral: true });
+          return;
+        }
+        if (entry) removeFromQueue(entry.ticketId);
+        await interaction.reply("🔒 Fermeture...");
+        await interaction.channel.delete().catch(() => {});
+        await refreshQueueDisplay();
         return;
       }
     } catch (err) {
-      console.error("[tickets] Erreur :", err);
+      console.error("[tickets] Erreur interaction :", err);
+      const payload = { content: "Une erreur est survenue.", ephemeral: true };
+      if (interaction.deferred || interaction.replied) {
+        await interaction.editReply(payload).catch(() => {});
+      } else {
+        await interaction.reply(payload).catch(() => {});
+      }
     }
   });
 
-  // --- Conversation IA dans les tickets de type "ai" ---
+  client.on("voiceStateUpdate", (oldState, newState) => {
+    const entry = queueEntries.find(
+      (e) =>
+        e.preferredMode === "voice" &&
+        e.meetingChannelId === newState.channelId &&
+        e.awaitingJoinSince &&
+        e.userId === newState.member?.id
+    );
+    if (entry) {
+      entry.awaitingJoinSince = null;
+      handleMeetingJoined(entry).catch((err) => console.error("[tickets] Erreur confirmation présence vocal :", err));
+    }
+  });
+
   client.on("messageCreate", async (message) => {
     if (message.author.bot) return;
-    const info = ticketsByChannel.get(message.channelId);
-    if (!info || info.kind !== "ai") return;
+
+    // --- Quelqu'un se présente dans son salon de rendez-vous texte ---
+    const meetingEntry = queueEntries.find(
+      (e) =>
+        e.preferredMode === "text" &&
+        e.meetingChannelId === message.channelId &&
+        e.awaitingJoinSince &&
+        e.userId === message.author.id
+    );
+    if (meetingEntry) {
+      meetingEntry.awaitingJoinSince = null;
+      await handleMeetingJoined(meetingEntry);
+      return;
+    }
+
+    // --- Entretien IA dans un fil de ticket ---
+    const intake = intakeByThread.get(message.channelId);
+    if (!intake || intake.userId !== message.author.id) return;
     if (!message.content.trim()) return;
 
     await message.channel.sendTyping().catch(() => {});
 
-    const history = aiHistoryByChannel.get(message.channelId) ?? [];
-    aiHistoryByChannel.set(message.channelId, history);
-    history.push({ role: "user", text: message.content });
-    if (history.length > MAX_AI_HISTORY) history.splice(0, history.length - MAX_AI_HISTORY);
+    intake.history.push({ role: "user", text: message.content });
+    if (intake.history.length > MAX_INTAKE_HISTORY) intake.history.splice(0, intake.history.length - MAX_INTAKE_HISTORY);
 
-    let reply;
+    let analysis;
     try {
-      reply = await gemini.askSupport(history);
-      history.push({ role: "model", text: reply });
-      if (history.length > MAX_AI_HISTORY) history.splice(0, history.length - MAX_AI_HISTORY);
+      analysis = await gemini.analyzeTicketIntake(intake.history);
     } catch (err) {
-      console.error("[tickets] Erreur IA support :", err);
-      reply =
-        "Désolé, je n'ai pas pu répondre pour le moment. Tu peux réessayer, ou fermer ce ticket " +
-        "et en réouvrir un avec le staff humain.";
+      // Gemini indisponible/quota dépassé : on n'abandonne pas la personne
+      // sans réponse, on escalade directement par sécurité.
+      console.error("[tickets] Erreur IA intake, escalade par sécurité :", err);
+      analysis = {
+        done: true,
+        reply: "Je n'arrive pas à analyser ta demande pour le moment — je transmets directement ton ticket au staff par sécurité.",
+        summary: "Analyse IA indisponible (erreur ou quota dépassé) — escaladé automatiquement par sécurité.",
+        severity: 3,
+        isMisuse: false,
+        misuseReason: "",
+        needsAdmin: true,
+        preferredMode: "text",
+      };
     }
 
-    if (reply.length > DISCORD_MESSAGE_LIMIT) {
-      reply = reply.slice(0, DISCORD_MESSAGE_LIMIT - 3) + "...";
+    intake.history.push({ role: "model", text: analysis.reply });
+    if (intake.history.length > MAX_INTAKE_HISTORY) intake.history.splice(0, intake.history.length - MAX_INTAKE_HISTORY);
+
+    let reply = analysis.reply || "...";
+    if (reply.length > DISCORD_MESSAGE_LIMIT) reply = reply.slice(0, DISCORD_MESSAGE_LIMIT - 3) + "...";
+    await message.channel.send(reply).catch((err) => console.error("[tickets] Échec envoi message intake :", err));
+
+    if (!analysis.done) return;
+
+    intakeByThread.delete(message.channelId);
+
+    if (analysis.isMisuse) {
+      if (modBot?.applyStrike) {
+        await modBot
+          .applyStrike({
+            guildId: message.guild.id,
+            userId: intake.userId,
+            reason: `Abus du système de tickets : ${analysis.misuseReason || "usage hors-sujet"}`,
+          })
+          .catch((err) => console.error("[tickets] Échec avertissement (abus ticket) :", err));
+      }
+      await message.channel.send("🔒 Ticket fermé.").catch(() => {});
+      await message.channel.setArchived(true, "Ticket clos (abus détecté)").catch(() => {});
+      return;
     }
 
-    await message.channel.send(reply).catch((err) => {
-      console.error("[tickets] Échec de l'envoi du message IA :", err);
+    if (!analysis.needsAdmin) {
+      await message.channel.send("🔒 Ticket résolu, il se ferme automatiquement.").catch(() => {});
+      await message.channel.setArchived(true, "Ticket résolu par l'IA").catch(() => {});
+      return;
+    }
+
+    queueEntries.push({
+      ticketId: message.channelId,
+      userId: intake.userId,
+      username: intake.username,
+      summary: analysis.summary || "(pas de résumé)",
+      severity: analysis.severity,
+      preferredMode: analysis.preferredMode,
+      createdAt: Date.now(),
+      scheduledAt: null,
+      meetingChannelId: null,
+      awaitingJoinSince: null,
     });
+    persistQueue();
+    await refreshQueueDisplay();
+
+    await message.channel.send("✅ Tu as été ajouté·e à la liste d'attente, le staff va te proposer un rendez-vous.").catch(() => {});
+    await message.channel.setArchived(true, "Intake terminé, en liste d'attente").catch(() => {});
   });
 
   client.login(discordToken);

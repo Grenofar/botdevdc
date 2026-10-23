@@ -21,7 +21,7 @@ const { GeminiClient } = require("./gemini");
 const { requireEnv } = require("./env");
 const { loadJSON, saveJSON } = require("./store");
 
-const BAN_THRESHOLD = 2;
+const BAN_THRESHOLD = 3;
 const STRIKES_FILE = "moderation-strikes.json";
 const STATE_FILE = "moderation-state.json";
 const QUARANTINE_CHANNEL_NAME = "quarantaine";
@@ -418,6 +418,19 @@ function startModerationBot() {
     return { strikes, banned, threshold: BAN_THRESHOLD, dmSent };
   }
 
+  // Un salon créé avec des permissionOverwrites explicites ne "sync" plus
+  // automatiquement avec sa catégorie côté API (contrairement à un salon
+  // créé à la main dans le client Discord, qui copie les overwrites de la
+  // catégorie au moment de la création) — on recopie donc nous-mêmes la
+  // permission du rôle Membre définie sur la catégorie, pour ne pas la
+  // perdre silencieusement sur les salons qu'on crée dedans.
+  function categoryRoleOverwrite(category, roleId) {
+    if (!category || !roleId) return null;
+    const existing = category.permissionOverwrites?.cache.get(roleId);
+    if (!existing) return null;
+    return { id: roleId, allow: existing.allow.bitfield, deny: existing.deny.bitfield };
+  }
+
   function isTempVoiceOwner(interaction) {
     return tempVoiceOwners.get(interaction.channelId) === interaction.user.id;
   }
@@ -455,22 +468,26 @@ function startModerationBot() {
       const member = newState.member;
       if (!hubChannel || !member) return;
 
+      const overwrites = [
+        { id: hubChannel.guild.roles.everyone.id, deny: [PermissionFlagsBits.SetVoiceChannelStatus] },
+        {
+          id: member.id,
+          allow: [
+            PermissionFlagsBits.ManageChannels,
+            PermissionFlagsBits.MoveMembers,
+            PermissionFlagsBits.SetVoiceChannelStatus,
+          ],
+        },
+      ];
+      const memberOverwrite = categoryRoleOverwrite(hubChannel.parent, memberRoleId);
+      if (memberOverwrite) overwrites.push(memberOverwrite);
+
       const created = await hubChannel.guild.channels
         .create({
           name: `🔊 Vocal de ${member.displayName}`.slice(0, 100),
           type: ChannelType.GuildVoice,
           parent: hubChannel.parentId,
-          permissionOverwrites: [
-            { id: hubChannel.guild.roles.everyone.id, deny: [PermissionFlagsBits.SetVoiceChannelStatus] },
-            {
-              id: member.id,
-              allow: [
-                PermissionFlagsBits.ManageChannels,
-                PermissionFlagsBits.MoveMembers,
-                PermissionFlagsBits.SetVoiceChannelStatus,
-              ],
-            },
-          ],
+          permissionOverwrites: overwrites,
         })
         .catch((err) => {
           console.error("[modération] Échec création du salon vocal temporaire :", err);
@@ -621,6 +638,18 @@ function startModerationBot() {
           return;
         }
         const newName = interaction.fields.getTextInputValue(TEMP_RENAME_INPUT_ID).trim().slice(0, 100);
+
+        if (gemini) {
+          const check = await gemini.moderateChannelLabel(newName).catch(() => ({ violation: false, reason: "" }));
+          if (check.violation) {
+            await interaction.reply({
+              content: `🚫 Nom refusé (${check.reason || "contenu inapproprié"}). Choisis-en un autre.`,
+              ephemeral: true,
+            });
+            return;
+          }
+        }
+
         await interaction.channel.setName(newName).catch((err) => {
           console.error("[modération] Échec renommage salon vocal temporaire :", err);
         });
@@ -691,6 +720,18 @@ function startModerationBot() {
           return;
         }
         const status = interaction.fields.getTextInputValue(TEMP_STATUS_INPUT_ID).trim();
+
+        if (status && gemini) {
+          const check = await gemini.moderateChannelLabel(status).catch(() => ({ violation: false, reason: "" }));
+          if (check.violation) {
+            await interaction.reply({
+              content: `🚫 Statut refusé (${check.reason || "contenu inapproprié"}). Choisis-en un autre.`,
+              ephemeral: true,
+            });
+            return;
+          }
+        }
+
         await client.rest
           .put(Routes.channelVoiceStatus(interaction.channelId), { body: { status: status || null } })
           .catch((err) => {
