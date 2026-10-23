@@ -146,9 +146,8 @@ function startWelcomeBot() {
         `Bienvenue ${member} !\n\n` +
           `Direction <#${welcomeChannelId}> pour accepter les règles et débloquer le rôle Membre ` +
           "(accès à tous les salons publics du serveur).\n\n" +
-          "Profite bien de ton séjour ! 🎉"
+          "Profite bien ! 🎉"
       )
-      .addFields({ name: "Membre n°", value: `${member.guild.memberCount}`, inline: true })
       .setFooter({ text: member.guild.name, iconURL: guildIconURL })
       .setTimestamp();
 

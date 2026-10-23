@@ -47,7 +47,7 @@ développeurs :
   le rôle Staff), rôle « Demandeur Staff » attribué pendant les tickets
   humains.
 - **`welcome-bot.js`** — à l'arrivée d'un nouveau membre, annonce son arrivée
-  (avatar, pseudo, numéro de membre) dans un salon dédié en renvoyant vers
+  (avatar, @pseudo) dans un salon dédié en renvoyant vers
   le salon des règles — embed structuré aux couleurs du serveur (icône,
   footer), pas juste un mur de texte. Un bouton d'acceptation y attribue le
   rôle « Membre ». Anti-spam : **au plus une annonce par personne par 24h**
@@ -404,8 +404,8 @@ conséquence automatique.
 **Bienvenue** : l'embed de règlement (icône du serveur, sections
 Règles/Modération/Anti-raid, footer) se poste tout seul dans
 `WELCOME_CHANNEL_ID` au démarrage du bot. Chaque nouvelle arrivée déclenche
-en plus une annonce (avatar, @pseudo, "Membre n° X", lien vers le salon des
-règles pour débloquer le rôle Membre) dans `WELCOME_ARRIVAL_CHANNEL_ID` —
+en plus une annonce (avatar, @pseudo, lien vers le salon des règles pour
+débloquer le rôle Membre) dans `WELCOME_ARRIVAL_CHANNEL_ID` —
 **au plus une fois par 24h par personne** (mémorisé dans
 `data/welcome-announced.json`), pour éviter le spam si quelqu'un
 rejoint/quitte/rejoint le serveur plusieurs fois dans la journée. Le
