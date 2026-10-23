@@ -3,8 +3,6 @@
 const {
   Client,
   GatewayIntentBits,
-  PermissionFlagsBits,
-  ChannelType,
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
@@ -18,9 +16,6 @@ const RULES_TITLE = "📜 Règlement du serveur";
 const BRAND_COLOR = 0x5865f2;
 const ANNOUNCED_FILE = "welcome-announced.json";
 const STATE_FILE = "welcome-state.json";
-const DEV_CATEGORY_NAME = "💻 ESPACE DEV";
-const DEV_TEXT_CHANNEL_NAME = "💻・dev-general";
-const DEV_VOICE_CHANNEL_NAME = "🔊 Vocal Dev";
 
 function startWelcomeBot() {
   let discordToken, welcomeChannelId, verifiedRoleId, arrivalChannelId;
@@ -43,108 +38,9 @@ function startWelcomeBot() {
 
   // Retient l'ID du message de règles plutôt que de le rechercher parmi
   // les derniers messages à chaque redémarrage.
-  const welcomeState = loadJSON(STATE_FILE, {
-    rulesMessageId: null,
-    devCategoryId: null,
-    devTextChannelId: null,
-    devVoiceChannelId: null,
-  });
+  const welcomeState = loadJSON(STATE_FILE, { rulesMessageId: null });
   function persistWelcomeState() {
     saveJSON(STATE_FILE, welcomeState);
-  }
-
-  // Base du serveur demandée : avant de valider les règles, un nouveau
-  // membre ne doit rien voir — ça reste une question de permissions de
-  // salon (@everyone sans accès par défaut, débloqué pour le rôle Membre),
-  // pas quelque chose que ce bot peut imposer à ta place. Ce qu'il peut
-  // faire : créer lui-même le premier espace réservé aux membres vérifiés,
-  // un salon texte + un salon vocal "dev", avec les permissions déjà
-  // posées correctement (@everyone refusé, rôle Membre autorisé) — pas
-  // besoin de les créer à la main. Idempotent comme les autres bots du
-  // projet (salon stats, salon quarantaine...) : relance sans risque de
-  // doublon, ne crée que ce qui manque.
-  async function ensureDevSpace(guild) {
-    let category = welcomeState.devCategoryId
-      ? await guild.channels.fetch(welcomeState.devCategoryId).catch(() => null)
-      : null;
-    if (!category) {
-      category =
-        guild.channels.cache.find(
-          (c) => c.type === ChannelType.GuildCategory && c.name === DEV_CATEGORY_NAME
-        ) ?? null;
-    }
-    if (!category) {
-      category = await guild.channels
-        .create({ name: DEV_CATEGORY_NAME, type: ChannelType.GuildCategory })
-        .catch((err) => {
-          console.error("[bienvenue] Échec création catégorie dev :", err);
-          return null;
-        });
-    }
-    if (!category) return;
-    if (welcomeState.devCategoryId !== category.id) {
-      welcomeState.devCategoryId = category.id;
-      persistWelcomeState();
-    }
-
-    const overwrites = [
-      { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
-      {
-        id: verifiedRoleId,
-        allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory],
-      },
-    ];
-
-    let textChannel = welcomeState.devTextChannelId
-      ? await guild.channels.fetch(welcomeState.devTextChannelId).catch(() => null)
-      : null;
-    if (!textChannel) {
-      textChannel = await guild.channels
-        .create({
-          name: DEV_TEXT_CHANNEL_NAME,
-          type: ChannelType.GuildText,
-          parent: category.id,
-          permissionOverwrites: overwrites,
-        })
-        .catch((err) => {
-          console.error("[bienvenue] Échec création salon texte dev :", err);
-          return null;
-        });
-      if (textChannel) {
-        welcomeState.devTextChannelId = textChannel.id;
-        persistWelcomeState();
-      }
-    } else {
-      await textChannel.permissionOverwrites.set(overwrites).catch(() => {});
-    }
-
-    const voiceOverwrites = [
-      { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
-      { id: verifiedRoleId, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect] },
-    ];
-
-    let voiceChannel = welcomeState.devVoiceChannelId
-      ? await guild.channels.fetch(welcomeState.devVoiceChannelId).catch(() => null)
-      : null;
-    if (!voiceChannel) {
-      voiceChannel = await guild.channels
-        .create({
-          name: DEV_VOICE_CHANNEL_NAME,
-          type: ChannelType.GuildVoice,
-          parent: category.id,
-          permissionOverwrites: voiceOverwrites,
-        })
-        .catch((err) => {
-          console.error("[bienvenue] Échec création salon vocal dev :", err);
-          return null;
-        });
-      if (voiceChannel) {
-        welcomeState.devVoiceChannelId = voiceChannel.id;
-        persistWelcomeState();
-      }
-    } else {
-      await voiceChannel.permissionOverwrites.set(voiceOverwrites).catch(() => {});
-    }
   }
 
   function buildRulesMessage(guild) {
@@ -224,13 +120,6 @@ function startWelcomeBot() {
     } else {
       console.error(`[bienvenue] Salon WELCOME_CHANNEL_ID (${welcomeChannelId}) introuvable.`);
     }
-
-    const guild = client.guilds.cache.first();
-    if (guild) {
-      await ensureDevSpace(guild).catch((err) => {
-        console.error("[bienvenue] Échec mise en place de l'espace dev :", err);
-      });
-    }
   });
 
   client.on("guildMemberAdd", async (member) => {
@@ -273,11 +162,10 @@ function startWelcomeBot() {
 
       const chatChannelId = process.env.CHANNEL_ID;
       const chatChannelMention = chatChannelId ? `<#${chatChannelId}>` : "#salon-avec-bot";
-      const devChannelMention = welcomeState.devTextChannelId ? `<#${welcomeState.devTextChannelId}>` : "l'espace dev";
       await interaction.reply({
         content:
           `✅ Rôle Membre attribué, bienvenue sur le serveur !\n` +
-          `Tu peux essayer notre bot IA dans ${chatChannelMention}, et retrouver les autres devs dans ${devChannelMention}.`,
+          `Tu peux essayer notre bot IA dans ${chatChannelMention}.`,
         ephemeral: true,
       });
     } catch (err) {

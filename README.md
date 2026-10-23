@@ -52,12 +52,8 @@ développeurs :
   footer), pas juste un mur de texte. Un bouton d'acceptation y attribue le
   rôle « Membre ». L'annonce ne se poste qu'**une seule fois par personne**
   (mémorisé sur disque) — reste silencieux si quelqu'un quitte puis revient.
-  Crée aussi tout seul, au démarrage, le premier espace réservé aux membres
-  vérifiés : une catégorie **💻 ESPACE DEV** avec un salon texte
-  (`💻・dev-general`) et un salon vocal (`🔊 Vocal Dev`), invisibles pour
-  tout le monde tant que le rôle Membre n'est pas attribué — c'est la base
-  du serveur : avant d'accepter les règles, un nouveau membre ne voit rien
-  d'autre que le salon des règles.
+  C'est la base du serveur : avant d'accepter les règles, un nouveau membre
+  ne voit rien d'autre que le salon des règles.
 - **`antiraid-bot.js`** — détecte les vagues d'arrivées suspectes (raid) et
   réagit en quelques millisecondes avec les outils natifs de Discord :
   vérification par téléphone temporaire, invitations + MP coupés
@@ -85,9 +81,9 @@ Gemini (`gemini.js`) et la même clé API. Tous les bots partagent la lecture
 des variables d'environnement (`env.js`).
 
 **Persistance** : les avertissements de modération, les tickets ouverts, la
-mémoire de conversation du chat, les arrivées déjà annoncées et l'espace dev
-déjà créé sont sauvegardés sur disque (`data/*.json` via `store.js`,
-écriture atomique) et survivent à un redémarrage du bot.
+mémoire de conversation du chat et les arrivées déjà annoncées sont
+sauvegardés sur disque (`data/*.json` via `store.js`, écriture atomique) et
+survivent à un redémarrage du bot.
 ⚠️ Ça implique un changement important dans la façon de mettre à jour le
 bot — voir la section déploiement plus bas.
 
@@ -105,13 +101,13 @@ bot — voir la section déploiement plus bas.
 | Chat         | Message Content Intent           | Send Messages, Manage Messages, Read Message History, Create Private Threads, Send Messages in Threads, Manage Threads, Manage Roles |
 | Modération   | Message Content Intent           | **Administrator**                                                |
 | Tickets      | Message Content Intent            | View Channels, Send Messages, Read Message History, Manage Channels |
-| Bienvenue    | Server Members Intent             | View Channels, Send Messages, Read Message History, Manage Roles, Manage Channels |
+| Bienvenue    | Server Members Intent             | View Channels, Send Messages, Read Message History, Manage Roles |
 | Anti-raid    | Server Members Intent + Presence Intent | **Administrator**                                          |
 
 ⚠️ **Modération et Anti-raid ont `Administrator`, pas une liste de
 permissions précises** — volontaire : ce sont les deux seuls bots qui
 doivent voir/agir sur **tous** les salons, y compris les salons privés
-(tickets, espace dev...). `Administrator` fait ignorer à Discord toutes les
+(tickets...). `Administrator` fait ignorer à Discord toutes les
 restrictions de salon pour ce rôle — c'est large, donne cette permission
 uniquement à ces deux bots, pas aux autres.
 
@@ -132,9 +128,7 @@ invitation existante ne se met pas à jour toute seule). Même chose pour le
 bot **chat** si invité avant l'ajout des discussions privées : réinvite-le
 avec les 4 nouvelles permissions (Create Private Threads, Send Messages in
 Threads, Manage Threads, Manage Roles) pour que le bouton fonctionne et que
-le staff ait accès aux fils. Idem pour le bot **bienvenue** si invité avant
-l'ajout de l'espace dev auto-créé : réinvite-le avec **Manage Channels** en
-plus, sinon il ne pourra pas créer la catégorie/les salons.
+le staff ait accès aux fils.
 
 Les commandes slash (`/ticket-panel`, `/raid-status`, etc.) s'enregistrent
 au niveau du serveur (pas globalement) : elles apparaissent
@@ -172,11 +166,6 @@ imposer à ta place :
 2. Donne la permission **Voir le salon** au rôle Membre (`WELCOME_VERIFIED_ROLE_ID`)
    sur chaque catégorie que tu veux débloquer une fois vérifié.
 
-Le bot bienvenue applique déjà ce principe lui-même sur l'espace qu'il crée
-(catégorie `💻 ESPACE DEV`) : `@everyone` refusé, rôle Membre autorisé,
-posé automatiquement au démarrage — pas besoin de le configurer à la main
-pour cette catégorie précise.
-
 ## Variables d'environnement
 
 | Variable                    | Requis | Bot        | Description                                       |
@@ -195,7 +184,7 @@ pour cette catégorie précise.
 | `WELCOME_DISCORD_TOKEN`      | oui    | Bienvenue  | Token du bot                                          |
 | `WELCOME_CHANNEL_ID`         | oui    | Bienvenue  | Salon où poster les règles + le bouton                |
 | `WELCOME_ARRIVAL_CHANNEL_ID` | oui    | Bienvenue  | Salon où annoncer chaque nouvelle arrivée              |
-| `WELCOME_VERIFIED_ROLE_ID`   | oui    | Bienvenue  | Rôle donné une fois vérifié — débloque aussi l'espace dev auto-créé |
+| `WELCOME_VERIFIED_ROLE_ID`   | oui    | Bienvenue  | Rôle donné une fois vérifié                            |
 | `ANTIRAID_DISCORD_TOKEN`     | oui    | Anti-raid  | Token du bot                                          |
 | `ANTIRAID_ALERT_CHANNEL_ID`  | oui    | Anti-raid  | Salon des alertes (staff uniquement)                   |
 | `ANTIRAID_STAFF_ROLE_ID`     | oui    | Anti-raid  | Rôle notifié en cas de raid                            |
@@ -258,8 +247,8 @@ plan gratuit (voir [Trustpilot](https://www.trustpilot.com/review/bot-hosting.ne
 "Replace all files"** pour les mises à jour : "Replace all files" supprime
 tout ce qui est déjà sur le serveur avant de recopier le dépôt, ce qui
 effacerait le dossier `data/` (avertissements, tickets, mémoire de
-conversation, arrivées déjà annoncées, espace dev déjà créé) à chaque mise
-à jour du code. "Merge" garde les fichiers existants et ne touche qu'à ceux
+conversation, arrivées déjà annoncées) à chaque mise à jour du code.
+"Merge" garde les fichiers existants et ne touche qu'à ceux
 du dépôt (`data/` n'y est pas, donc jamais concerné).
 
 Retourne dans l'onglet **Files** → icône **GitHub** → stratégie **"Merge"**
@@ -412,13 +401,6 @@ plusieurs fois. Le bouton ✅ (après lecture des règles) attribue le rôle
 Membre — configure les permissions de tes salons pour qu'ils exigent ce
 rôle si tu veux vraiment bloquer l'accès avant vérification (voir la
 section "La base du serveur" plus haut).
-
-Au démarrage, ce même bot crée aussi (si besoin) la catégorie
-**💻 ESPACE DEV** avec un salon texte (`💻・dev-general`) et un salon vocal
-(`🔊 Vocal Dev`), avec les permissions déjà posées : `@everyone` refusé,
-rôle Membre (`WELCOME_VERIFIED_ROLE_ID`) autorisé. Idempotent — relance le
-bot sans risque de doublon, ça ne crée que ce qui manque, et les IDs créés
-sont mémorisés dans `data/welcome-state.json`.
 
 **Anti-raid** : automatique, rien à faire par défaut. Dès que
 `ANTIRAID_JOIN_THRESHOLD` arrivées se produisent en moins de
