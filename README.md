@@ -1,9 +1,12 @@
 # botdevdc
 
 Cinq bots Discord en Node.js (discord.js), lancés dans le **même process**
-(un seul déploiement bot-hosting.net) mais chacun avec **sa propre
-application Discord** (son propre token), pour une communauté de
-développeurs :
+(un seul déploiement bot-hosting.net), pour une communauté de
+développeurs. **Seulement deux applications Discord** (deux tokens) : le
+bot **Bienvenue** a la sienne, et **Modération, Tickets, Chat et
+Anti-raid tournent tous sur le même compte Discord** (même `Client`) —
+`tickets-bot.js`/`chat-bot.js`/`antiraid-bot.js` s'attachent au `Client`
+créé par `moderation-bot.js` au lieu d'ouvrir chacun leur propre connexion :
 
 - **`chat-bot.js`** — discute naturellement dans un salon dédié et en DM,
   via l'IA de Google (Gemini), avec mémoire de conversation (isolée par
@@ -12,7 +15,8 @@ développeurs :
   invitation explicite (bouton natif Discord « Ajouter des membres » du
   fil) — avec 4 contrôles pour son propriétaire : supprimer, réinitialiser
   la mémoire IA, changer de conversation (archive + nouveau fil), ou
-  enregistrer un export texte (10 Ko max, épinglé dans le fil).
+  enregistrer un export texte (10 Ko max, épinglé dans le fil). Partage le
+  `Client` du bot modération — pas d'application Discord séparée.
 - **`moderation-bot.js`** — modère automatiquement tout le serveur. Détection
   anti-scam/phishing par motifs (faux liens Nitro/Discord/Steam) **toujours
   active, même sans `GEMINI_API_KEY`** : si `MOD_QUARANTINE_ROLE_ID` est
@@ -25,12 +29,14 @@ développeurs :
   bot supprime le message et avertit l'auteur (avec un motif et un exemple
   générés par l'IA) ; à la **3ᵉ infraction**, bannissement automatique (1ʳᵉ
   et 2ᵉ = avertissement en MP).
-  `/ban-liste` affiche les membres actuellement bannis, `/deban <id>` en
-  débannit un et réinitialise son compteur d'avertissements (permission
-  **Bannir des membres** requise pour les deux) ; si `MOD_PANEL_CHANNEL_ID`
-  est configuré, un panneau de boutons équivalent (+ menu pour
-  `/quarantaine-lever`) est posté dans un salon admin, en plus des
-  commandes slash qui restent disponibles partout. Si
+  `/ban <joueur> [raison]` bannit manuellement sans passer par le compteur
+  d'avertissements (décision directe du staff, pas une escalade
+  automatique). `/ban-liste` affiche les membres actuellement bannis,
+  `/deban <id>` en débannit un et réinitialise son compteur
+  d'avertissements (permission **Bannir des membres** requise pour les
+  trois) ; si `MOD_PANEL_CHANNEL_ID` est configuré, un panneau de boutons
+  équivalent (+ menu pour `/quarantaine-lever`) est posté dans un salon
+  admin, en plus des commandes slash qui restent disponibles partout. Si
   `MOD_VOICE_HUB_CHANNEL_ID` est configuré, ce même bot gère aussi un salon
   vocal "hub" : le rejoindre crée un salon personnel (`🔊 Vocal de
   <pseudo>`) dans la même catégorie et y déplace la personne — le plus
@@ -78,8 +84,10 @@ développeurs :
   pas le salon d'arrivée.
   C'est la base du serveur : avant d'accepter les règles, un nouveau membre
   ne voit rien d'autre que le salon des règles.
-- **`antiraid-bot.js`** — détecte les vagues d'arrivées suspectes (raid) et
-  réagit en quelques millisecondes avec les outils natifs de Discord :
+- **`antiraid-bot.js`** — partage lui aussi le `Client` du bot modération
+  (pas d'application Discord séparée). Détecte les vagues d'arrivées
+  suspectes (raid) et réagit en quelques millisecondes avec les outils
+  natifs de Discord :
   vérification par téléphone temporaire, invitations + MP coupés
   server-wide, puis kick/timeout automatique des comptes les plus
   suspects selon un score de risque (âge du compte, avatar par défaut,
@@ -91,8 +99,9 @@ développeurs :
   immédiate au staff avec la liste de qui est présent, sans transcription
   ni écoute du vocal (juste un humain prévenu qui va voir par lui-même).
   Bannit aussi **instantanément** tout bot qui rejoint le serveur sans
-  figurer dans `ANTIRAID_ALLOWED_BOT_IDS` (liste blanche des 5 bots du
-  projet). Crée aussi une catégorie `📊 STATISTIQUES` avec 2 salons vocaux
+  figurer dans `ANTIRAID_ALLOWED_BOT_IDS` (liste blanche des 2 applications
+  Discord du projet — Modération et Bienvenue). Crée aussi une catégorie
+  `📊 STATISTIQUES` avec 2 salons vocaux
   non-rejoignables affichant le nombre de membres et de connectés (bots
   exclus des deux comptes) — mis à jour **en temps réel** (le bot est
   informé immédiatement à chaque arrivée/départ/changement de statut en
@@ -113,83 +122,74 @@ bot — voir la section déploiement plus bas.
 
 ## Prérequis
 
-- **Une application Discord par bot visible dans la liste ci-dessous** créée
-  sur le [Discord Developer Portal](https://discord.com/developers/applications)
-  (chacune son propre token) — **4 applications pour 5 bots** : Modération
-  et Tickets tournent sur le **même compte Discord** (`tickets-bot.js`
-  s'attache au `Client` déjà créé par `moderation-bot.js`, pas de
-  connexion ni de token séparés), donc une seule application couvre les
-  deux.
+- **Seulement 2 applications Discord** pour les 5 bots, créées sur le
+  [Discord Developer Portal](https://discord.com/developers/applications) :
+  une pour **Bienvenue**, une pour **Modération** — Tickets, Chat et
+  Anti-raid n'ont pas d'application à eux, ils s'attachent tous les trois
+  au `Client` déjà créé par `moderation-bot.js` (pas de connexion ni de
+  token séparés).
 - Une clé API Google AI (Gemini) sur [Google AI Studio](https://aistudio.google.com/apikey)
   (partagée par les bots chat, modération, tickets et anti-raid — optionnelle
   pour modération, voir plus bas).
 
 ### Configuration de chaque bot dans le Developer Portal
 
-| Bot          | Intent privilégié à activer     | Permissions à l'invitation                                  |
-|--------------|----------------------------------|----------------------------------------------------------------|
-| Chat         | Message Content Intent           | View Channels, Send Messages, Embed Links, Manage Messages, Read Message History, Create Private Threads, Send Messages in Threads, Manage Threads, Manage Roles |
-| Modération + Tickets | Message Content Intent    | **Administrator**                                                |
-| Bienvenue    | Server Members Intent             | View Channels, Send Messages, Embed Links, Read Message History, Manage Roles |
-| Anti-raid    | Server Members Intent + Presence Intent | **Administrator**                                          |
+| Application Discord | Intents privilégiés à activer | Permissions à l'invitation |
+|---|---|---|
+| **Modération** (fait tourner Modération + Tickets + Chat + Anti-raid) | Message Content Intent, Server Members Intent, Presence Intent | **Administrator** |
+| **Bienvenue** | Server Members Intent | View Channels, Send Messages, Embed Links, Read Message History, Manage Roles |
 
-⚠️ **Modération et Anti-raid ont `Administrator`, pas une liste de
-permissions précises** — volontaire : ce sont les deux seuls bots qui
-doivent voir/agir sur **tous** les salons, y compris les salons privés
-(tickets...). `Administrator` fait ignorer à Discord toutes les
-restrictions de salon pour ce rôle — c'est large, donne cette permission
-uniquement à ces deux bots, pas aux autres.
+⚠️ **L'application Modération a `Administrator`, pas une liste de
+permissions précises** — volontaire : modération et anti-raid (qui
+tournent dessus) doivent voir/agir sur **tous** les salons, y compris les
+salons privés (tickets, fils...). `Administrator` fait ignorer à Discord
+toutes les restrictions de salon pour ce rôle, et couvre aussi largement
+tout ce dont tickets/chat ont besoin (Embed Links, Create Private
+Threads, Manage Threads, Manage Channels, Manage Roles...) — pas besoin
+de cocher une liste détaillée, ni de réinviter cette application quand
+une fonctionnalité en ajoute une nouvelle (contrairement à Bienvenue).
 
-⚠️ **Embed Links** est nécessaire pour tout bot qui poste un embed (Chat,
-Tickets, Bienvenue) — sans elle, l'envoi du message échoue avec
-`DiscordAPIError[50013]: Missing Permissions`, même si "Send Messages" est
-bien accordé. Et une permission accordée au rôle au niveau du **serveur**
-ne suffit pas si le salon a des **permissions personnalisées** (ex: un
-salon mis en lecture seule pour `@everyone`) — dans ce cas, ajoute une
-surcharge explicite pour le rôle du bot directement sur ce salon (icône ⚙️
-du salon → Permissions), les réglages de salon passent toujours avant ceux
-du rôle.
-
-⚠️ Le bot **Anti-raid** a besoin en plus de **Presence Intent** (en plus de
-Server Members Intent qu'il avait déjà) pour les salons de statistiques
-(`👥 Membres` / `🟢 En ligne`) — sans ça, impossible de savoir qui est
-réellement connecté pour exclure les bots du compteur. Active-le dans
-l'onglet **Bot** de son application si ce n'est pas déjà fait.
+Active ses 3 intents privilégiés (Message Content, Server Members,
+Presence) dans l'onglet **Bot** de cette application — Presence est
+nécessaire pour les salons de statistiques de l'anti-raid (`👥 Membres` /
+`🟢 En ligne`, qui doit savoir qui est réellement connecté pour exclure
+les bots du compteur), Server Members pour l'anti-raid et pour que le bot
+reçoive bien les événements de présence côté serveur.
 
 Les "Privileged Gateway Intents" se trouvent dans l'onglet **Bot** de
 chaque application. Les permissions se choisissent dans **OAuth2 → URL
-Generator** (scope `bot`, + `applications.commands` pour les bots
-modération, tickets et anti-raid qui utilisent des commandes slash) ; l'URL
-générée en bas de page sert à inviter le bot sur le serveur. ⚠️ Si le bot
-modération a été invité **avant** l'ajout de `/ban-liste`/`/deban`, il faut
-le réinviter avec ce scope en plus pour que ces commandes apparaissent (une
-invitation existante ne se met pas à jour toute seule). Même chose pour le
-bot **chat** si invité avant l'ajout des discussions privées : réinvite-le
-avec les 4 nouvelles permissions (Create Private Threads, Send Messages in
-Threads, Manage Threads, Manage Roles) pour que le bouton fonctionne et que
-le staff ait accès aux fils.
+Generator** (scope `bot` + `applications.commands`, pour les commandes
+slash /ban, /raid-status, etc.) ; l'URL générée en bas de page sert à
+inviter le bot sur le serveur.
 
-Les commandes slash (`/raid-status`, `/ban-liste`, etc. — le bot tickets
-n'en a aucune, tout y passe par boutons/menus) s'enregistrent
-au niveau du serveur (pas globalement) : elles apparaissent
-**immédiatement** après un redémarrage, pas besoin d'attendre — l'attente
-jusqu'à 1h ne concerne que les commandes globales, qu'on n'utilise pas ici.
+Les commandes slash (`/raid-status`, `/ban-liste`, etc. — tickets-bot.js
+n'en a aucune, tout y passe par boutons/menus) s'enregistrent au niveau du
+serveur (pas globalement) : elles apparaissent **immédiatement** après un
+redémarrage, pas besoin d'attendre — l'attente jusqu'à 1h ne concerne que
+les commandes globales, qu'on n'utilise pas ici.
 
-Pour le bot **bienvenue**, après l'avoir invité, remonte son rôle
+Pour le bot **Bienvenue**, après l'avoir invité, remonte son rôle
 au-dessus du rôle "vérifié" dans Paramètres du serveur → Rôles (sinon il
-n'aura pas le droit de l'attribuer). Pour le bot **tickets**, le rôle Staff
-doit être marqué "Mentionnable" (Paramètres du serveur → Rôles → Staff) pour
-que la notification en ping fonctionne vraiment, et le bot doit pouvoir
-voir/écrire dans le salon `TICKETS_STAFF_CHANNEL_ID` (normalement déjà le
-cas avec les permissions du tableau ci-dessus, sauf si ce salon a des
-restrictions spécifiques).
+n'aura pas le droit de l'attribuer). Le rôle Staff (`TICKETS_STAFF_ROLE_ID`
+/ `ANTIRAID_STAFF_ROLE_ID`) doit être marqué "Mentionnable" (Paramètres du
+serveur → Rôles) pour que les pings fonctionnent vraiment.
 
-`CHANNEL_ID` (bot de chat) et `WELCOME_CHANNEL_ID` s'obtiennent par clic
-droit sur le salon → Copier l'identifiant (Mode développeur requis :
-Discord → Réglages → Avancés → Mode développeur). Même méthode pour les IDs
-de rôle (`TICKETS_STAFF_ROLE_ID`, `WELCOME_VERIFIED_ROLE_ID`) — crée
-d'abord ces rôles dans Paramètres du serveur → Rôles s'ils n'existent pas
-encore (ex: "Staff", "Membre").
+⚠️ **Embed Links** doit être accordée (couverte par `Administrator` ici,
+mais à vérifier pour Bienvenue) — sans elle, poster un embed échoue avec
+`DiscordAPIError[50013]: Missing Permissions`, même si "Send Messages" est
+bon. Une permission accordée au rôle au niveau du **serveur** ne suffit
+pas non plus si un salon a des **permissions personnalisées** (ex: lecture
+seule pour `@everyone`) — dans ce cas, ajoute une surcharge explicite pour
+le rôle du bot directement sur ce salon (icône ⚙️ → Permissions), les
+réglages de salon passent toujours avant ceux du rôle (ça ne s'applique
+pas à l'application Modération, `Administrator` ignore ces restrictions).
+
+`CHANNEL_ID` (chat) et `WELCOME_CHANNEL_ID` s'obtiennent par clic droit
+sur le salon → Copier l'identifiant (Mode développeur requis : Discord →
+Réglages → Avancés → Mode développeur). Même méthode pour les IDs de rôle
+(`TICKETS_STAFF_ROLE_ID`, `WELCOME_VERIFIED_ROLE_ID`) — crée d'abord ces
+rôles dans Paramètres du serveur → Rôles s'ils n'existent pas encore (ex:
+"Staff", "Membre").
 
 ### La base du serveur : accès bloqué avant vérification
 
@@ -209,21 +209,19 @@ imposer à ta place :
 
 | Variable                    | Requis | Bot        | Description                                       |
 |------------------------------|--------|------------|-----------------------------------------------------|
-| `DISCORD_TOKEN`              | oui    | Chat       | Token du bot                                         |
-| `CHANNEL_ID`                 | oui    | Chat       | Salon où discuter                                     |
-| `MOD_DISCORD_TOKEN`          | oui    | Modération | Token du bot                                          |
+| `MOD_DISCORD_TOKEN`          | oui    | Modération (+ Tickets, Chat, Anti-raid) | Token de l'unique application partagée |
 | `MOD_QUARANTINE_ROLE_ID`     | non    | Modération | Rôle quarantaine — si absent, ban direct sur scam/phishing |
 | `MOD_VOICE_HUB_CHANNEL_ID`   | non    | Modération | Salon vocal "hub" — le rejoindre crée un salon vocal personnel |
-| `MOD_PANEL_CHANNEL_ID`       | non    | Modération | Salon admin où poster le panneau de boutons (liste bannis/débannir/quarantaine) |
+| `MOD_PANEL_CHANNEL_ID`       | non    | Modération | Salon admin où poster le panneau de boutons (bannir/liste bannis/débannir/quarantaine) |
 | `TICKETS_STAFF_ROLE_ID`      | oui    | Tickets ; optionnel pour Chat | Pingé pour les rendez-vous, accès aux fils/salons créés — si défini, donne aussi au staff accès aux fils IA privés (Chat) |
 | `TICKETS_PANEL_CHANNEL_ID`   | oui    | Tickets    | Salon "Prendre un ticket" — les fils de ticket y sont créés |
 | `TICKETS_STAFF_CHANNEL_ID`   | oui    | Tickets    | File d'attente + planification des rendez-vous (menus) |
 | `TICKETS_CATEGORY_ID`        | non    | Tickets    | Catégorie où créer les salons de rendez-vous (vocal/texte) |
+| `CHANNEL_ID`                 | oui    | Chat       | Salon où discuter (en plus des DM)                    |
 | `WELCOME_DISCORD_TOKEN`      | oui    | Bienvenue  | Token du bot                                          |
 | `WELCOME_CHANNEL_ID`         | oui    | Bienvenue  | Salon où poster les règles + le bouton                |
 | `WELCOME_ARRIVAL_CHANNEL_ID` | oui    | Bienvenue  | Salon où annoncer chaque nouvelle arrivée              |
 | `WELCOME_VERIFIED_ROLE_ID`   | oui    | Bienvenue  | Rôle donné une fois vérifié                            |
-| `ANTIRAID_DISCORD_TOKEN`     | oui    | Anti-raid  | Token du bot                                          |
 | `ANTIRAID_ALERT_CHANNEL_ID`  | oui    | Anti-raid  | Salon des alertes (staff uniquement)                   |
 | `ANTIRAID_STAFF_ROLE_ID`     | oui    | Anti-raid  | Rôle notifié en cas de raid                            |
 | `ANTIRAID_JOIN_THRESHOLD`    | non    | Anti-raid  | Arrivées déclenchant le mode raid (défaut 6)           |
@@ -236,9 +234,10 @@ Si les variables d'un bot manquent, seul ce bot ne démarre pas (message
 clair dans les logs) — les autres continuent de fonctionner normalement.
 Exceptions : `GEMINI_API_KEY` absente pour **Modération** ne l'empêche pas
 de démarrer, ça désactive juste la modération de ton par IA (l'anti-scam
-par règles continue de tourner) ; et **Tickets** dépend entièrement de
-**Modération** (même Client Discord) — sans `MOD_DISCORD_TOKEN`, Tickets
-ne démarre pas non plus, quelles que soient ses propres variables.
+par règles continue de tourner) ; et **Tickets, Chat et Anti-raid
+dépendent tous entièrement de Modération** (même `Client` Discord) — sans
+`MOD_DISCORD_TOKEN`, aucun des trois ne démarre, quelles que soient leurs
+propres variables.
 
 **Modèles Gemini par défaut** (si `GEMINI_MODEL` n'est pas défini) :
 `gemini-3.5-flash-lite` pour le chat et les tickets (rapide/économique,
@@ -550,10 +549,11 @@ légitime avec un compte tout neuf peut être timeout par erreur — vérifie
 pas dans `ANTIRAID_ALLOWED_BOT_IDS` est **banni instantanément**, avec une
 alerte dans `ANTIRAID_ALERT_CHANNEL_ID`. ⚠️ Tant que cette variable est
 vide/absente, la protection est **inactive** (aucun bot n'est banni) —
-volontaire, pour ne pas risquer de bannir un des 5 bots légitimes du
-projet sur un serveur pas encore configuré. Remplis-la avec les 5 IDs
-**avant** d'inviter un nouveau bot, sinon il sera banni à son arrivée
-(clic droit sur le bot dans la liste des membres → Copier l'identifiant).
+volontaire, pour ne pas risquer de bannir l'une des 2 applications
+légitimes du projet sur un serveur pas encore configuré. Remplis-la avec
+les 2 IDs (Modération et Bienvenue) **avant** d'inviter un nouveau bot,
+sinon il sera banni à son arrivée (clic droit sur le bot dans la liste des
+membres → Copier l'identifiant).
 
 **Statistiques serveur** : au démarrage, le bot anti-raid crée (si besoin)
 une catégorie `📊 STATISTIQUES` avec 2 salons vocaux non-rejoignables —

@@ -1,9 +1,6 @@
 "use strict";
 
 const {
-  Client,
-  GatewayIntentBits,
-  Partials,
   ChannelType,
   PermissionFlagsBits,
   ActionRowBuilder,
@@ -43,10 +40,17 @@ const THREAD_AUTO_ARCHIVE_MINUTES = 10080; // 7 jours
 const THREAD_MESSAGE_FETCH_LIMIT = 200;
 const SAVE_MAX_BYTES = 10 * 1024;
 
-function startChatBot() {
-  let discordToken, geminiApiKey, channelId;
+// Partage le Client de modération (voir startModerationBot()) au lieu
+// d'ouvrir sa propre connexion sous un second token — modBot.client a déjà
+// tous les intents nécessaires (dont DirectMessages + les partials DM).
+function startChatBot(modBot) {
+  if (!modBot?.client) {
+    console.log("[chat] Bot de modération indisponible — bot de chat désactivé (même compte Discord, pas de token séparé).");
+    return;
+  }
+
+  let geminiApiKey, channelId;
   try {
-    discordToken = requireEnv("DISCORD_TOKEN");
     geminiApiKey = requireEnv("GEMINI_API_KEY");
     channelId = requireEnv("CHANNEL_ID");
   } catch (err) {
@@ -149,15 +153,7 @@ function startChatBot() {
     );
   }
 
-  const client = new Client({
-    intents: [
-      GatewayIntentBits.Guilds,
-      GatewayIntentBits.GuildMessages,
-      GatewayIntentBits.DirectMessages,
-      GatewayIntentBits.MessageContent,
-    ],
-    partials: [Partials.Channel, Partials.Message],
-  });
+  const client = modBot.client;
 
   // Poste le message d'accueil et retient son ID plutôt que de rechercher
   // parmi les 20 derniers messages à chaque redémarrage — sur un salon de
@@ -493,7 +489,8 @@ function startChatBot() {
     });
   });
 
-  client.login(discordToken);
+  // Pas de client.login() ici : moderation-bot.js s'en charge, une fois
+  // que tous les modules partageant ce client ont fini de s'y attacher.
 }
 
 module.exports = { startChatBot };

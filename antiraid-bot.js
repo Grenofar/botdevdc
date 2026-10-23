@@ -1,8 +1,6 @@
 "use strict";
 
 const {
-  Client,
-  GatewayIntentBits,
   PermissionFlagsBits,
   GuildVerificationLevel,
   ApplicationCommandOptionType,
@@ -146,10 +144,17 @@ async function refreshStatsChannels(guild, channels) {
   });
 }
 
-function startAntiRaidBot() {
-  let discordToken, alertChannelId, staffRoleId, geminiApiKey;
+// Partage le Client de modération (voir startModerationBot()) au lieu
+// d'ouvrir sa propre connexion sous un second token — modBot.client a déjà
+// les intents privilégiés GuildMembers/GuildPresences nécessaires ici.
+function startAntiRaidBot(modBot) {
+  if (!modBot?.client) {
+    console.log("[antiraid] Bot de modération indisponible — bot anti-raid désactivé (même compte Discord, pas de token séparé).");
+    return;
+  }
+
+  let alertChannelId, staffRoleId, geminiApiKey;
   try {
-    discordToken = requireEnv("ANTIRAID_DISCORD_TOKEN");
     alertChannelId = requireEnv("ANTIRAID_ALERT_CHANNEL_ID");
     staffRoleId = requireEnv("ANTIRAID_STAFF_ROLE_ID");
     geminiApiKey = requireEnv("GEMINI_API_KEY");
@@ -187,14 +192,7 @@ function startAntiRaidBot() {
     timer: null,
   };
 
-  const client = new Client({
-    intents: [
-      GatewayIntentBits.Guilds,
-      GatewayIntentBits.GuildMembers,
-      GatewayIntentBits.GuildPresences,
-      GatewayIntentBits.GuildVoiceStates,
-    ],
-  });
+  const client = modBot.client;
 
   async function resolveChannel(guild, channelId) {
     const cached = guild.channels.cache.get(channelId);
@@ -535,7 +533,8 @@ function startAntiRaidBot() {
     }
   });
 
-  client.login(discordToken);
+  // Pas de client.login() ici : moderation-bot.js s'en charge, une fois
+  // que tous les modules partageant ce client ont fini de s'y attacher.
 }
 
 module.exports = { startAntiRaidBot };

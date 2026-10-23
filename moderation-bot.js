@@ -3,6 +3,7 @@
 const {
   Client,
   GatewayIntentBits,
+  Partials,
   PermissionFlagsBits,
   ApplicationCommandOptionType,
   ChannelType,
@@ -28,6 +29,8 @@ const STATE_FILE = "moderation-state.json";
 const QUARANTINE_CHANNEL_NAME = "quarantaine";
 const TEMP_VOICE_EMPTY_DELETE_DELAY_MS = 15_000;
 const PANEL_TITLE = "🛡️ Panneau modération";
+const PANEL_BAN_ID = "mod_panel_ban";
+const PANEL_BAN_SELECT_ID = "mod_panel_ban_select";
 const PANEL_BAN_LIST_ID = "mod_panel_ban_list";
 const PANEL_UNBAN_ID = "mod_panel_unban";
 const PANEL_UNBAN_MODAL_ID = "mod_panel_unban_modal";
@@ -124,13 +127,23 @@ function startModerationBot() {
     saveJSON(STATE_FILE, modState);
   }
 
+  // Ce Client est aussi partagé par tickets-bot.js, chat-bot.js et
+  // antiraid-bot.js (voir startTicketsBot/startChatBot/startAntiRaidBot) —
+  // les intents couvrent donc l'union de ce que les quatre utilisent, pas
+  // seulement la modération. GuildMembers et GuildPresences sont des
+  // intents privilégiés : à activer dans l'onglet Bot de CETTE application
+  // Discord (celle de la modération), en plus de Message Content Intent.
   const client = new Client({
     intents: [
       GatewayIntentBits.Guilds,
       GatewayIntentBits.GuildMessages,
       GatewayIntentBits.MessageContent,
       GatewayIntentBits.GuildVoiceStates,
+      GatewayIntentBits.DirectMessages,
+      GatewayIntentBits.GuildMembers,
+      GatewayIntentBits.GuildPresences,
     ],
+    partials: [Partials.Channel, Partials.Message],
   });
 
   // Supprime un salon vocal temporaire ~15s après qu'il soit redevenu vide
@@ -210,15 +223,21 @@ function startModerationBot() {
       .setDescription(
         "Actions rapides pour le staff — réservé aux admins (permission " +
           "requise selon le bouton).\n\n" +
+          "🔨 **Bannir** — choisis un membre dans le menu à bannir directement.\n" +
           "📋 **Liste des bannis** — affiche les membres actuellement bannis.\n" +
           "🔓 **Débannir** — ouvre une fenêtre pour entrer l'ID à débannir.\n" +
           (quarantineRoleId
             ? "🔓 **Lever une quarantaine** — choisis un membre dans le menu ci-dessous.\n\n"
             : "\n") +
-          "Les commandes `/ban-liste`, `/deban` et `/quarantaine-lever` restent aussi disponibles."
+          "Les commandes `/ban`, `/ban-liste`, `/deban` et `/quarantaine-lever` restent aussi disponibles."
       );
 
     const row1 = new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId(PANEL_BAN_ID)
+        .setLabel("Bannir")
+        .setEmoji("🔨")
+        .setStyle(ButtonStyle.Danger),
       new ButtonBuilder()
         .setCustomId(PANEL_BAN_LIST_ID)
         .setLabel("Liste des bannis")
@@ -262,6 +281,25 @@ function startModerationBot() {
 
   // --- Logique partagée entre les commandes slash et les boutons/menu du
   // panneau, pour ne jamais avoir deux implémentations qui divergent.
+
+  // Ban manuel décidé par le staff — distinct du système d'avertissements
+  // (applyStrike) : pas d'escalade automatique ici, c'est une décision
+  // humaine directe, donc pas de compteur à incrémenter.
+  async function doBan(interaction, targetUser, reason) {
+    await interaction.deferReply({ ephemeral: true });
+    const finalReason = reason?.trim() || `Banni par ${interaction.user.tag ?? interaction.user.username}`;
+
+    const banned = await interaction.guild.members.ban(targetUser.id, { reason: finalReason }).catch((err) => {
+      console.error("[modération] Échec du ban manuel :", err);
+      return null;
+    });
+    if (!banned) {
+      await interaction.editReply("Échec du ban — vérifie que la personne n'est pas déjà bannie.");
+      return;
+    }
+
+    await interaction.editReply(`🔨 ${targetUser.tag ?? targetUser.username} a été banni.\nMotif : ${finalReason}`);
+  }
 
   async function doBanList(interaction) {
     await interaction.deferReply({ ephemeral: true });
@@ -327,6 +365,24 @@ function startModerationBot() {
   client.once("clientReady", async () => {
     console.log(`[modération] Connecté en tant que ${client.user.tag}`);
 
+    await registerCommand({
+      name: "ban",
+      description: "Bannit un membre manuellement",
+      options: [
+        {
+          name: "joueur",
+          description: "Le membre à bannir",
+          type: ApplicationCommandOptionType.User,
+          required: true,
+        },
+        {
+          name: "raison",
+          description: "Motif du ban (optionnel)",
+          type: ApplicationCommandOptionType.String,
+          required: false,
+        },
+      ],
+    });
     await registerCommand({
       name: "ban-liste",
       description: "Affiche la liste des membres actuellement bannis",
@@ -760,6 +816,25 @@ function startModerationBot() {
       }
 
       // --- Boutons/menu du panneau admin ---
+      if (interaction.isButton() && interaction.customId === PANEL_BAN_ID) {
+        if (!hasPerm(interaction, PermissionFlagsBits.BanMembers)) {
+          await interaction.reply({ content: "Il te faut la permission Bannir des membres pour faire ça.", ephemeral: true });
+          return;
+        }
+        const select = new UserSelectMenuBuilder().setCustomId(PANEL_BAN_SELECT_ID).setPlaceholder("Qui bannir ?");
+        await interaction.reply({ components: [new ActionRowBuilder().addComponents(select)], ephemeral: true });
+        return;
+      }
+
+      if (interaction.isUserSelectMenu() && interaction.customId === PANEL_BAN_SELECT_ID) {
+        if (!hasPerm(interaction, PermissionFlagsBits.BanMembers)) {
+          await interaction.reply({ content: "Il te faut la permission Bannir des membres pour faire ça.", ephemeral: true });
+          return;
+        }
+        await doBan(interaction, interaction.users.first(), null);
+        return;
+      }
+
       if (interaction.isButton() && interaction.customId === PANEL_BAN_LIST_ID) {
         if (!hasPerm(interaction, PermissionFlagsBits.BanMembers)) {
           await interaction.reply({ content: "Il te faut la permission Bannir des membres pour faire ça.", ephemeral: true });
@@ -811,7 +886,7 @@ function startModerationBot() {
 
       // --- Commandes slash ---
       if (!interaction.isChatInputCommand()) return;
-      if (!["ban-liste", "deban", "quarantaine-lever"].includes(interaction.commandName)) return;
+      if (!["ban", "ban-liste", "deban", "quarantaine-lever"].includes(interaction.commandName)) return;
 
       if (interaction.commandName === "quarantaine-lever") {
         if (!hasPerm(interaction, PermissionFlagsBits.ManageRoles)) {
@@ -824,6 +899,11 @@ function startModerationBot() {
 
       if (!hasPerm(interaction, PermissionFlagsBits.BanMembers)) {
         await interaction.reply({ content: "Il te faut la permission Bannir des membres pour faire ça.", ephemeral: true });
+        return;
+      }
+
+      if (interaction.commandName === "ban") {
+        await doBan(interaction, interaction.options.getUser("joueur", true), interaction.options.getString("raison"));
         return;
       }
 
