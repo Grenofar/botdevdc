@@ -109,7 +109,7 @@ async function ensureLevelRole(guild, level) {
   const p = guild.roles
     .create({
       name: `Niveau ${level}`,
-      color: TIER_COLORS[Math.min(Math.floor((level - 1) / 5), TIER_COLORS.length - 1)],
+      color: TIER_COLORS[Math.max(0, Math.min(Math.floor((level - 1) / 5), TIER_COLORS.length - 1))],
       reason: "Système de niveaux",
     })
     .then((role) => {
@@ -124,7 +124,9 @@ async function ensureLevelRole(guild, level) {
 
 async function syncLevelRole(member, level) {
   const target = Math.min(level, MAX_ROLE_LEVEL);
-  if (target < 1) return;
+  if (target < 0) return;
+  // Pas de rôle de niveau tant que la personne n'est pas Membre (règles acceptées).
+  if (ctx?.verifiedRoleId && !member.roles.cache.has(ctx.verifiedRoleId)) return;
   const role = await ensureLevelRole(member.guild, target);
   const levelRoleIds = new Set(Object.values(state.roles));
   const stale = member.roles.cache.filter((r) => r.id !== role.id && levelRoleIds.has(r.id));
@@ -132,25 +134,35 @@ async function syncLevelRole(member, level) {
   if (!member.roles.cache.has(role.id)) await member.roles.add(role, "Changement de niveau");
 }
 
-// Au démarrage : remet le bon rôle à chaque personne qui a déjà de l'XP
-// (rôle supprimé à la main, bot resté éteint, etc.). Ne touche à rien si tout est déjà bon.
+// Au démarrage : donne à chaque Membre le rôle de son niveau (Niveau 0 s'il n'a pas encore d'XP).
+// Liste les membres par REST (guild.members.list) — pas de requête gateway (opcode 8), qui entrerait
+// en conflit avec le fetch des stats de l'anti-raid. Ne touche à rien si le rôle est déjà bon.
 async function resyncAllRoles(guild) {
-  // Pas de guild.members.fetch() global ici : c'est une requête gateway (opcode 8) limitée
-  // à quelques-unes par intervalle, et l'anti-raid en fait déjà une au démarrage pour ses stats.
-  // On passe par des fetch individuels (REST) seulement pour les gens qui ont de l'XP.
-  const stats = { total: 0, level0: 0, absents: 0, ok: 0, corriges: 0, erreurs: 0 };
-  for (const [userId, u] of Object.entries(state.users)) {
-    stats.total++;
-    const level = Math.min(levelFromXp(u.xp).level, MAX_ROLE_LEVEL);
-    if (level < 1) {
-      stats.level0++;
+  const verifiedRoleId = ctx?.verifiedRoleId;
+  const members = [];
+  try {
+    let after;
+    for (;;) {
+      const batch = await guild.members.list({ limit: 1000, after });
+      if (!batch.size) break;
+      members.push(...batch.values());
+      after = batch.lastKey();
+      if (batch.size < 1000) break;
+    }
+  } catch (err) {
+    console.error("[niveaux] Impossible de lister les membres pour resynchroniser les rôles :", err);
+    return;
+  }
+
+  const stats = { total: members.length, nonMembres: 0, ok: 0, corriges: 0, erreurs: 0 };
+  for (const member of members) {
+    if (member.user.bot) continue;
+    if (verifiedRoleId && !member.roles.cache.has(verifiedRoleId)) {
+      stats.nonMembres++;
       continue;
     }
-    const member = guild.members.cache.get(userId) || (await guild.members.fetch(userId).catch(() => null));
-    if (!member) {
-      stats.absents++; // a quitté le serveur
-      continue;
-    }
+    const u = state.users[member.id];
+    const level = Math.min(u ? levelFromXp(u.xp).level : 0, MAX_ROLE_LEVEL);
     const expected = state.roles[level];
     if (expected && member.roles.cache.has(expected)) {
       stats.ok++;
@@ -161,12 +173,12 @@ async function resyncAllRoles(guild) {
       stats.corriges++;
     } catch (err) {
       stats.erreurs++;
-      console.error(`[niveaux] Resynchronisation du rôle impossible pour ${userId} (niveau ${level}) :`, err);
+      console.error(`[niveaux] Resynchronisation du rôle impossible pour ${member.id} (niveau ${level}) :`, err);
     }
   }
   console.log(
-    `[niveaux] Resync : ${stats.total} membres suivis — ${stats.level0} encore niveau 0 (pas de rôle avant le niveau 1), ` +
-      `${stats.ok} déjà bons, ${stats.corriges} corrigés, ${stats.absents} partis, ${stats.erreurs} erreurs.`
+    `[niveaux] Resync : ${stats.total} comptes — ${stats.nonMembres} pas encore Membre, ` +
+      `${stats.ok} déjà bons, ${stats.corriges} corrigés, ${stats.erreurs} erreurs.`
   );
 }
 
@@ -292,7 +304,7 @@ function buildInfoEmbed(guild) {
       { name: "🛠️ Bonus dev", value: devLine },
       {
         name: "🏅 Rôles",
-        value: `Un rôle par niveau, de **Niveau 1** à **Niveau ${MAX_ROLE_LEVEL}**. Il remplace le précédent à chaque montée de niveau.`,
+        value: `Dès que tu es **Membre**, tu reçois le rôle **Niveau 0**. Ensuite, un rôle par niveau jusqu'à **Niveau ${MAX_ROLE_LEVEL}** : il remplace le précédent à chaque montée.`,
       },
       {
         name: "📊 Ton résumé",
@@ -378,6 +390,8 @@ function startLevelsBot(modBot) {
   const infoChannelId = process.env.LEVEL_CHANNEL || DEFAULT_INFO_CHANNEL_ID;
   if (!process.env.LEVEL_CHANNEL) console.log("[niveaux] LEVEL_CHANNEL absent — salon par défaut utilisé.");
   const devRoleId = process.env.DEV_ROLE || null;
+  const verifiedRoleId = process.env.WELCOME_VERIFIED_ROLE_ID || null;
+  if (!verifiedRoleId) console.log("[niveaux] WELCOME_VERIFIED_ROLE_ID absent — Niveau 0 donné à tout le monde dès l'arrivée.");
   if (!devRoleId) console.log("[niveaux] DEV_ROLE absent — pas de bonus ×2 pour les devs.");
 
   loadState();
@@ -388,7 +402,7 @@ function startLevelsBot(modBot) {
       console.error("[niveaux] Aucun serveur trouvé — système de niveaux inactif.");
       return;
     }
-    ctx = { client, guild, devRoleId, announceChannelId: process.env.LEVELS_ANNOUNCE_CHANNEL_ID || null };
+    ctx = { client, guild, devRoleId, verifiedRoleId, announceChannelId: process.env.LEVELS_ANNOUNCE_CHANNEL_ID || null };
 
     await ensureInfoMessage(guild, infoChannelId);
     resyncAllRoles(guild).catch((err) => console.error("[niveaux] resyncAllRoles :", err));
@@ -396,6 +410,32 @@ function startLevelsBot(modBot) {
     setInterval(() => voiceTick(guild).catch((err) => console.error("[niveaux] Tick vocal :", err)), 60 * 1000);
     setInterval(() => dirty && saveState(), 30 * 1000);
     console.log("[niveaux] Système de niveaux démarré.");
+  });
+
+  const giveCurrentLevelRole = async (member) => {
+    const u = state.users[member.id];
+    await syncLevelRole(member, u ? levelFromXp(u.xp).level : 0);
+  };
+
+  // Devient Membre (bouton ✅ du bot Bienvenue) -> reçoit son rôle de niveau (Niveau 0 pour un nouveau).
+  client.on("guildMemberUpdate", async (oldMember, newMember) => {
+    try {
+      if (!ctx?.verifiedRoleId || newMember.user.bot || oldMember.partial) return;
+      if (oldMember.roles.cache.has(ctx.verifiedRoleId) || !newMember.roles.cache.has(ctx.verifiedRoleId)) return;
+      await giveCurrentLevelRole(newMember);
+    } catch (err) {
+      console.error("[niveaux] guildMemberUpdate :", err);
+    }
+  });
+
+  // Sans rôle Membre configuré : Niveau 0 dès l'arrivée.
+  client.on("guildMemberAdd", async (member) => {
+    try {
+      if (!ctx || ctx.verifiedRoleId || member.user.bot) return;
+      await giveCurrentLevelRole(member);
+    } catch (err) {
+      console.error("[niveaux] guildMemberAdd :", err);
+    }
   });
 
   client.on("messageCreate", async (msg) => {
