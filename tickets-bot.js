@@ -10,6 +10,7 @@ const {
   ModalBuilder,
   TextInputBuilder,
   TextInputStyle,
+  StringSelectMenuBuilder,
 } = require("discord.js");
 const { requireEnv } = require("./env");
 const { loadJSON, saveJSON } = require("./store");
@@ -25,6 +26,17 @@ const MODE_NOAI_ID = "tickets_mode_noai";
 const NOAI_MODAL_ID = "tickets_noai_modal";
 const NOAI_INPUT_ID = "tickets_noai_input";
 const CLOSE_TICKET_ID = "tickets_close";
+
+// Panneau staff : choisir un ticket ouvert, puis le fermer et/ou lever le
+// délai entre deux tickets de la personne. Les boutons d'action portent
+// "<salon>:<membre>" dans leur customId pour fonctionner même si le ticket
+// a été fermé entre-temps.
+const STAFF_MANAGE_ID = "tickets_staff_manage";
+const STAFF_PICK_ID = "tickets_staff_pick";
+const STAFF_CLOSE_PREFIX = "tickets_staff_close:";
+const STAFF_COOLDOWN_PREFIX = "tickets_staff_cd:";
+const STAFF_BOTH_PREFIX = "tickets_staff_both:";
+const STAFF_PANEL_TITLE = "🛠️ Gestion des tickets";
 
 const PANEL_TITLE = "🎫 Support";
 const USER_ROLE_NAME = "Ticket user";
@@ -52,6 +64,21 @@ function buildPanelMessage() {
     );
   const row = new ActionRowBuilder().addComponents(
     new ButtonBuilder().setCustomId(OPEN_BUTTON_ID).setLabel("Prendre un ticket").setEmoji("🎫").setStyle(ButtonStyle.Primary)
+  );
+  return { embeds: [embed], components: [row] };
+}
+
+function buildStaffPanelMessage() {
+  const embed = new EmbedBuilder()
+    .setTitle(STAFF_PANEL_TITLE)
+    .setDescription(
+      "Clique sur le bouton pour voir les tickets ouverts, en choisir un, puis :\n" +
+        "✅ **Fermer le ticket** (supprime le salon, retire le rôle Ticket user)\n" +
+        "⏱️ **Lever le délai** : la personne peut rouvrir un ticket tout de suite\n" +
+        "✅⏱️ **Les deux** à la fois"
+    );
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId(STAFF_MANAGE_ID).setLabel("Gérer les tickets ouverts").setEmoji("🛠️").setStyle(ButtonStyle.Primary)
   );
   return { embeds: [embed], components: [row] };
 }
@@ -213,6 +240,35 @@ function startTicketsBot(modBot) {
       persistTicketsState();
     }
     return category;
+  }
+
+  // Poste (ou retrouve) le panneau de gestion dans le salon staff, comme le
+  // panneau de tickets : l'ID du message est mémorisé.
+  async function ensureStaffPanelPosted() {
+    if (!staffChannelId) return;
+    const staffChannel =
+      client.channels.cache.get(staffChannelId) ??
+      (await client.channels.fetch(staffChannelId).catch((err) => {
+        console.error(`[tickets] Salon TICKETS_STAFF_CHANNEL_ID (${staffChannelId}) inaccessible : ${err.message}`);
+        return null;
+      }));
+    if (!staffChannel) return;
+
+    if (ticketsState.staffPanelMessageId) {
+      const existing = await staffChannel.messages.fetch(ticketsState.staffPanelMessageId).catch(() => null);
+      if (existing) {
+        await existing.edit(buildStaffPanelMessage()).catch(() => {});
+        return;
+      }
+    }
+    const sent = await staffChannel.send(buildStaffPanelMessage()).catch((err) => {
+      console.error("[tickets] Impossible de poster le panneau staff :", err);
+      return null;
+    });
+    if (sent) {
+      ticketsState.staffPanelMessageId = sent.id;
+      persistTicketsState();
+    }
   }
 
   async function notifyStaff(channel, ticket) {
@@ -410,6 +466,8 @@ function startTicketsBot(modBot) {
       console.error(`[tickets] Salon TICKETS_PANEL_CHANNEL_ID (${panelChannelId}) introuvable.`);
     }
 
+    await ensureStaffPanelPosted();
+
     const guild = client.guilds.cache.first();
     if (guild) {
       await ensureUserRole(guild);
@@ -550,6 +608,98 @@ function startTicketsBot(modBot) {
             ? `✅ Ton salon de ticket est ouvert : ${channel}\nRappel : un ticket sans IA n'est pas prioritaire.`
             : "❌ Impossible de créer ton salon, réessaie plus tard."
         );
+        return;
+      }
+
+      // --- Panneau staff : liste des tickets ouverts ---
+      if (interaction.isButton() && interaction.customId === STAFF_MANAGE_ID) {
+        if (!isStaff(interaction)) {
+          await interaction.reply({ content: "Réservé au staff.", ephemeral: true });
+          return;
+        }
+        if (openTickets.length === 0) {
+          await interaction.reply({ content: "Aucun ticket ouvert.", ephemeral: true });
+          return;
+        }
+        const shown = openTickets.slice(0, 25);
+        const select = new StringSelectMenuBuilder()
+          .setCustomId(STAFF_PICK_ID)
+          .setPlaceholder("Choisis un ticket")
+          .addOptions(
+            shown.map((t) => ({
+              label: `${t.username}${t.severity ? ` — gravité ${t.severity}/5` : ""}`.slice(0, 100),
+              description: (t.summary || "(pas de résumé)").replace(/\s+/g, " ").slice(0, 100),
+              value: t.channelId,
+            }))
+          );
+        await interaction.reply({
+          content: openTickets.length > shown.length ? `${openTickets.length} tickets ouverts, les 25 plus anciens sont affichés.` : undefined,
+          components: [new ActionRowBuilder().addComponents(select)],
+          ephemeral: true,
+        });
+        return;
+      }
+
+      // --- Panneau staff : ticket choisi, propose les actions ---
+      if (interaction.isStringSelectMenu() && interaction.customId === STAFF_PICK_ID) {
+        if (!isStaff(interaction)) {
+          await interaction.reply({ content: "Réservé au staff.", ephemeral: true });
+          return;
+        }
+        const ticket = openTickets.find((t) => t.channelId === interaction.values[0]);
+        if (!ticket) {
+          await interaction.update({ content: "Ce ticket n'est plus ouvert.", components: [] });
+          return;
+        }
+        const suffix = `${ticket.channelId}:${ticket.userId}`;
+        const row = new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId(`${STAFF_CLOSE_PREFIX}${suffix}`).setLabel("Fermer").setEmoji("✅").setStyle(ButtonStyle.Success),
+          new ButtonBuilder().setCustomId(`${STAFF_COOLDOWN_PREFIX}${suffix}`).setLabel("Lever le délai").setEmoji("⏱️").setStyle(ButtonStyle.Secondary),
+          new ButtonBuilder().setCustomId(`${STAFF_BOTH_PREFIX}${suffix}`).setLabel("Les deux").setStyle(ButtonStyle.Danger)
+        );
+        await interaction.update({
+          content: `Ticket de <@${ticket.userId}> (${ticket.channelId ? `<#${ticket.channelId}>` : ""}) — que faire ?`,
+          components: [row],
+        });
+        return;
+      }
+
+      // --- Panneau staff : exécution de l'action choisie ---
+      if (
+        interaction.isButton() &&
+        (interaction.customId.startsWith(STAFF_CLOSE_PREFIX) ||
+          interaction.customId.startsWith(STAFF_COOLDOWN_PREFIX) ||
+          interaction.customId.startsWith(STAFF_BOTH_PREFIX))
+      ) {
+        if (!isStaff(interaction)) {
+          await interaction.reply({ content: "Réservé au staff.", ephemeral: true });
+          return;
+        }
+        const id = interaction.customId;
+        const action = id.startsWith(STAFF_CLOSE_PREFIX) ? "close" : id.startsWith(STAFF_COOLDOWN_PREFIX) ? "cooldown" : "both";
+        const [channelId, userId] = id.slice(id.indexOf(":") + 1).split(":");
+
+        await interaction.deferUpdate();
+        const lines = [];
+
+        // Délai levé en premier : le délai démarre à l'ouverture du fil, donc
+        // supprimer l'entrée permet de rouvrir un ticket immédiatement (le
+        // délai normal repart à ce nouveau ticket).
+        if (action !== "close") {
+          cooldownByUser.delete(userId);
+          persistCooldown();
+          lines.push(`⏱️ Délai levé pour <@${userId}> : un nouveau ticket est possible tout de suite.`);
+        }
+        if (action !== "cooldown") {
+          const ticket = openTickets.find((t) => t.channelId === channelId);
+          if (ticket) {
+            await closeTicket(interaction.guild, ticket, null);
+            lines.push(`✅ Ticket de <@${userId}> fermé.`);
+          } else {
+            lines.push("ℹ️ Ce ticket était déjà fermé.");
+          }
+        }
+        await interaction.editReply({ content: lines.join("\n"), components: [] });
         return;
       }
 
