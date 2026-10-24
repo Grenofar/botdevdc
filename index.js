@@ -36,3 +36,11 @@ if (process.env.WELCOME_DISCORD_TOKEN) {
 } else {
   console.log("[bienvenue] WELCOME_DISCORD_TOKEN absent — bot de bienvenue non démarré.");
 }
+
+// Securiter Bot : application et token propres (comme Bienvenue). Il fait son
+// login() lui-même dans startSecuriterBot().
+if (process.env.SECURE_DISCORD_TOKEN) {
+  require("./securiter-bot").startSecuriterBot();
+} else {
+  console.log("[sécurité] SECURE_DISCORD_TOKEN absent — Securiter Bot non démarré.");
+}
