@@ -31,7 +31,9 @@ const USER_ROLE_NAME = "Ticket user";
 const CATEGORY_NAME = "🎫 Tickets";
 const DISCORD_MESSAGE_LIMIT = 2000;
 const MAX_INTAKE_HISTORY = 30;
-const TICKET_COOLDOWN_MS = 3 * 24 * 60 * 60 * 1000; // 3 jours, pour ne pas saturer le forfait Gemini
+const TICKET_COOLDOWN_MS = 24 * 60 * 60 * 1000; // 1 jour, pour ne pas saturer le forfait Gemini
+// Incrémenter ce numéro réinitialise une fois tous les tickets actifs et les délais au prochain démarrage.
+const RESET_VERSION = 1;
 
 const NOT_PRIORITY_NOTICE =
   "⚠️ **Ce ticket n'est pas prioritaire.** Le staff le traitera quand il sera disponible, " +
@@ -46,7 +48,7 @@ function buildPanelMessage() {
         "sans IA.\n\nSi un admin doit intervenir, tu reçois un **salon textuel privé** avec le staff.\n\n" +
         "⚠️ **Un ticket n'est jamais prioritaire** — le staff répond quand il peut.\n" +
         "⚠️ Si tu passes par l'IA, la conversation est analysée par une IA.\n" +
-        "⏳ Limite : 1 ticket tous les 3 jours par personne."
+        "⏳ Limite : 1 ticket par jour et par personne."
     );
   const row = new ActionRowBuilder().addComponents(
     new ButtonBuilder().setCustomId(OPEN_BUTTON_ID).setLabel("Prendre un ticket").setEmoji("🎫").setStyle(ButtonStyle.Primary)
@@ -325,7 +327,7 @@ function startTicketsBot(modBot) {
 
     if (!channel) {
       // Pas de salon créé : on rend la possibilité de réessayer plutôt que
-      // de bloquer la personne 3 jours pour une erreur de notre côté.
+      // de bloquer la personne 1 jour pour une erreur de notre côté.
       cooldownByUser.delete(intake.userId);
       persistCooldown();
       await thread.send("❌ Je n'ai pas réussi à créer ton salon de ticket. Réessaie plus tard ou préviens le staff.").catch(() => {});
@@ -336,6 +338,60 @@ function startTicketsBot(modBot) {
     await thread.send(`✅ Ton salon de ticket est ouvert : ${channel}\n\n${NOT_PRIORITY_NOTICE}`).catch(() => {});
     await thread.setArchived(true, "Ticket transféré dans un salon dédié").catch(() => {});
     return channel;
+  }
+
+  // Réinitialisation complète (une seule fois par RESET_VERSION) : supprime les salons de tickets
+  // ouverts et les fils d'entretien actifs, retire le rôle "Ticket user" à tout le monde,
+  // vide la liste des tickets ouverts et remet tous les délais à zéro.
+  async function resetAllTickets(guild, panelChannel) {
+    console.log("[tickets] Réinitialisation complète des tickets…");
+    const tickets = [...openTickets];
+    openTickets = [];
+    persistOpenTickets();
+    cooldownByUser.clear();
+    persistCooldown();
+    intakeByThread.clear();
+
+    let channelsDeleted = 0;
+    let threadsDeleted = 0;
+    for (const t of tickets) {
+      const ch = await guild.channels.fetch(t.channelId).catch(() => null);
+      if (!ch) continue;
+      await ch
+        .delete("Réinitialisation des tickets")
+        .then(() => channelsDeleted++)
+        .catch((err) => console.error(`[tickets] Suppression du salon ${t.channelId} impossible :`, err.message));
+    }
+
+    if (panelChannel?.threads) {
+      const active = await panelChannel.threads.fetchActive().catch(() => null);
+      for (const thread of active?.threads.values() ?? []) {
+        if (!thread.name.startsWith("ticket-")) continue;
+        await thread
+          .delete("Réinitialisation des tickets")
+          .then(() => threadsDeleted++)
+          .catch((err) => console.error(`[tickets] Suppression du fil ${thread.id} impossible :`, err.message));
+      }
+    }
+
+    const role = await ensureUserRole(guild);
+    let rolesRemoved = 0;
+    if (role) {
+      const holders = new Set([...role.members.keys(), ...tickets.map((t) => t.userId)]);
+      for (const id of holders) {
+        const member = await guild.members.fetch(id).catch(() => null);
+        if (member?.roles.cache.has(role.id)) {
+          await member.roles
+            .remove(role, "Réinitialisation des tickets")
+            .then(() => rolesRemoved++)
+            .catch((err) => console.error(`[tickets] Retrait du rôle Ticket user impossible pour ${id} :`, err.message));
+        }
+      }
+    }
+    console.log(
+      `[tickets] Réinitialisation terminée : ${tickets.length} ticket(s) ouvert(s) effacé(s), ` +
+        `${channelsDeleted} salon(s) et ${threadsDeleted} fil(s) supprimé(s), rôle retiré à ${rolesRemoved} personne(s), délais remis à zéro.`
+    );
   }
 
   client.once("clientReady", async () => {
@@ -358,6 +414,17 @@ function startTicketsBot(modBot) {
     if (guild) {
       await ensureUserRole(guild);
       await ensureCategory(guild);
+      if ((ticketsState.resetVersion ?? 0) < RESET_VERSION) {
+        try {
+          await resetAllTickets(guild, panelChannel);
+        } catch (err) {
+          console.error("[tickets] Erreur pendant la réinitialisation :", err);
+        } finally {
+          // Marqué fait même en cas d'erreur partielle, pour ne jamais effacer de nouveaux tickets au redémarrage suivant.
+          ticketsState.resetVersion = RESET_VERSION;
+          persistTicketsState();
+        }
+      }
     }
   });
 

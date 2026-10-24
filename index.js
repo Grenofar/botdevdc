@@ -28,6 +28,7 @@ if (process.env.MOD_DISCORD_TOKEN) {
     require("./dev-role-bot").startDevRoleBot(modBot);
     require("./repo-store-bot").startRepoStoreBot(modBot);
     require("./levels-bot").startLevelsBot(modBot);
+    require("./lang-roles-bot").startLangRolesBot(modBot);
     modBot.client.login(modBot.discordToken);
   }
 } else {
