@@ -1,0 +1,390 @@
+"use strict";
+
+// Système de niveaux — s'attache au Client de moderation-bot.js (comme tickets-bot,
+// antiraid-bot, etc.) : pas de token ni de connexion séparés.
+//
+// Sources d'XP :
+//   - messages      : MSG_XP, 1 fois par MSG_COOLDOWN_MS (anti-spam)
+//   - vocal         : VOICE_XP_PER_MIN / minute, seulement si >= 2 humains dans le salon,
+//                     pas en AFK, pas sourd
+//   - repo posté    : awardRepoPost(userId)      -> à appeler depuis repo-store-bot / repo-flex-bot
+//   - classement    : awardRepoRanking([...])    -> à appeler quand le classement des repos est calculé
+// Le rôle DEV_ROLE multiplie TOUT l'XP gagné par DEV_MULTIPLIER (x2).
+// Un rôle "Niveau N" est créé à la demande et remplace le précédent à chaque montée.
+
+const fs = require("fs");
+const path = require("path");
+const {
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  EmbedBuilder,
+  Events,
+  MessageFlags,
+} = require("discord.js");
+
+// --- Réglages -------------------------------------------------------------
+const DEFAULT_INFO_CHANNEL_ID = "1563283010789314591";
+const MSG_XP = 15;
+const MSG_MIN_LENGTH = 5;
+const MSG_COOLDOWN_MS = 60 * 1000;
+const VOICE_XP_PER_MIN = 6;
+const REPO_POST_XP = 150;
+const RANKING_BONUS_XP = [500, 300, 150]; // 1er, 2e, 3e du classement des repos
+const DEV_MULTIPLIER = 2;
+const MAX_ROLE_LEVEL = 30; // au-delà, la personne garde le rôle du niveau max
+const SUMMARY_BUTTON_ID = "levels_summary";
+
+const DATA_DIR = path.join(__dirname, "data");
+const DATA_FILE = path.join(DATA_DIR, "levels.json");
+
+const TIER_COLORS = [0x95a5a6, 0x2ecc71, 0x3498db, 0x9b59b6, 0xe67e22, 0xf1c40f];
+
+// --- État (persisté sur disque, écriture atomique, ne jette jamais) ----------
+let state = { users: {}, roles: {}, infoMessageId: null };
+let dirty = false;
+
+function loadState() {
+  try {
+    const p = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
+    state = {
+      users: p.users || {},
+      roles: p.roles || {},
+      infoMessageId: p.infoMessageId || null,
+    };
+  } catch (err) {
+    if (err.code !== "ENOENT") console.error("[niveaux] Lecture de data/levels.json impossible :", err);
+  }
+}
+
+function saveState() {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const tmp = DATA_FILE + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify(state));
+    fs.renameSync(tmp, DATA_FILE);
+    dirty = false;
+  } catch (err) {
+    console.error("[niveaux] Écriture de data/levels.json impossible :", err);
+  }
+}
+
+function userOf(id) {
+  if (!state.users[id]) {
+    state.users[id] = { xp: 0, msgs: 0, voiceMin: 0, repos: 0, rankXp: 0, lastMsgAt: 0 };
+  }
+  return state.users[id];
+}
+
+// --- Courbe de niveaux ------------------------------------------------------
+// XP nécessaire pour passer du niveau n au niveau n+1.
+function xpToNext(level) {
+  return 5 * level * level + 50 * level + 100;
+}
+
+function levelFromXp(totalXp) {
+  let level = 0;
+  let rem = totalXp;
+  while (rem >= xpToNext(level)) {
+    rem -= xpToNext(level);
+    level++;
+  }
+  return { level, into: rem, needed: xpToNext(level) };
+}
+
+// --- Contexte runtime (rempli au démarrage) ----------------------------------
+let ctx = null; // { client, guild, devRoleId, announceChannelId }
+
+const isDev = (member) => Boolean(ctx?.devRoleId) && member.roles.cache.has(ctx.devRoleId);
+
+// --- Rôles de niveau ----------------------------------------------------------
+const roleCreations = new Map(); // évite de créer 2 fois le même rôle en parallèle
+
+async function ensureLevelRole(guild, level) {
+  const known = state.roles[level] && guild.roles.cache.get(state.roles[level]);
+  if (known) return known;
+  if (roleCreations.has(level)) return roleCreations.get(level);
+
+  const p = guild.roles
+    .create({
+      name: `Niveau ${level}`,
+      color: TIER_COLORS[Math.min(Math.floor((level - 1) / 5), TIER_COLORS.length - 1)],
+      reason: "Système de niveaux",
+    })
+    .then((role) => {
+      state.roles[level] = role.id;
+      saveState();
+      return role;
+    })
+    .finally(() => roleCreations.delete(level));
+  roleCreations.set(level, p);
+  return p;
+}
+
+async function syncLevelRole(member, level) {
+  const target = Math.min(level, MAX_ROLE_LEVEL);
+  if (target < 1) return;
+  const role = await ensureLevelRole(member.guild, target);
+  const levelRoleIds = new Set(Object.values(state.roles));
+  const stale = member.roles.cache.filter((r) => r.id !== role.id && levelRoleIds.has(r.id));
+  if (stale.size) await member.roles.remove([...stale.keys()], "Changement de niveau");
+  if (!member.roles.cache.has(role.id)) await member.roles.add(role, "Changement de niveau");
+}
+
+// --- Attribution d'XP ----------------------------------------------------------
+async function addXp(member, baseXp, onCounted) {
+  if (!member || member.user.bot) return 0;
+  const gain = Math.round(baseXp * (isDev(member) ? DEV_MULTIPLIER : 1));
+  const u = userOf(member.id);
+  const before = levelFromXp(u.xp).level;
+  u.xp += gain;
+  if (onCounted) onCounted(u, gain);
+  dirty = true;
+
+  const after = levelFromXp(u.xp).level;
+  if (after > before) {
+    saveState();
+    try {
+      await syncLevelRole(member, after);
+    } catch (err) {
+      console.error(`[niveaux] Rôle de niveau impossible pour ${member.id} :`, err);
+    }
+    announceLevelUp(member, after).catch(() => {});
+  }
+  return gain;
+}
+
+async function announceLevelUp(member, level) {
+  if (!ctx?.announceChannelId) return;
+  const channel = await ctx.client.channels.fetch(ctx.announceChannelId).catch(() => null);
+  if (channel?.isTextBased()) {
+    await channel.send({
+      content: `🎉 ${member} passe **niveau ${level}** !`,
+      allowedMentions: { users: [member.id] },
+    });
+  }
+}
+
+// --- API exportée pour les bots de repos -----------------------------------------
+async function memberById(userId) {
+  if (!ctx) return null;
+  return ctx.guild.members.fetch(userId).catch(() => null);
+}
+
+/** À appeler quand quelqu'un poste un repo (repo-store-bot / repo-flex-bot). */
+async function awardRepoPost(userId) {
+  const member = await memberById(userId);
+  if (!member) return 0;
+  return addXp(member, REPO_POST_XP, (u) => {
+    u.repos++;
+  });
+}
+
+/**
+ * À appeler quand le classement des meilleurs repos est établi.
+ * @param {string[]} userIdsBestFirst auteurs des repos, du meilleur au moins bon
+ */
+async function awardRepoRanking(userIdsBestFirst) {
+  const seen = new Set();
+  let rank = 0;
+  for (const userId of userIdsBestFirst) {
+    if (rank >= RANKING_BONUS_XP.length) break;
+    if (seen.has(userId)) continue; // une personne = un seul bonus, même avec plusieurs repos
+    seen.add(userId);
+    const member = await memberById(userId);
+    if (!member) continue;
+    const bonus = RANKING_BONUS_XP[rank++];
+    await addXp(member, bonus, (u, gain) => {
+      u.rankXp += gain;
+    });
+  }
+}
+
+// --- XP vocal ---------------------------------------------------------------------
+async function voiceTick(guild) {
+  const byChannel = new Map();
+  for (const vs of guild.voiceStates.cache.values()) {
+    if (!vs.channelId || !vs.member || vs.member.user.bot) continue;
+    if (vs.channelId === guild.afkChannelId) continue;
+    if (!byChannel.has(vs.channelId)) byChannel.set(vs.channelId, []);
+    byChannel.get(vs.channelId).push(vs);
+  }
+  for (const list of byChannel.values()) {
+    if (list.length < 2) continue; // seul dans un vocal = pas d'XP (anti-farm)
+    for (const vs of list) {
+      if (vs.selfDeaf || vs.serverDeaf) continue;
+      await addXp(vs.member, VOICE_XP_PER_MIN, (u) => {
+        u.voiceMin++;
+      });
+    }
+  }
+}
+
+// --- Embeds -------------------------------------------------------------------------
+function progressBar(into, needed, size = 12) {
+  const filled = Math.max(0, Math.min(size, Math.floor((into / needed) * size)));
+  return "█".repeat(filled) + "░".repeat(size - filled);
+}
+
+function buildInfoEmbed(guild) {
+  const devLine = ctx?.devRoleId
+    ? `Les membres avec le rôle <@&${ctx.devRoleId}> gagnent **×${DEV_MULTIPLIER} d'XP** sur tout (donc montent 2× plus vite).`
+    : "Un bonus ×2 existe pour le rôle dev (non configuré pour l'instant).";
+  return new EmbedBuilder()
+    .setColor(0x5865f2)
+    .setTitle("📈 Système de niveaux")
+    .setDescription(
+      "Plus tu es actif sur le serveur, plus tu gagnes d'XP. Ton niveau monte, et ton rôle **Niveau N** change automatiquement à chaque palier."
+    )
+    .addFields(
+      {
+        name: "💬 Messages",
+        value: `**${MSG_XP} XP** par message (1 fois par minute max, minimum ${MSG_MIN_LENGTH} caractères — le spam ne rapporte rien).`,
+      },
+      {
+        name: "🔊 Vocal",
+        value: `**${VOICE_XP_PER_MIN} XP / minute** passée en vocal à au moins 2 personnes. Seul, en AFK ou micro/casque coupé côté sourd : rien.`,
+      },
+      {
+        name: "💻 Repos",
+        value: `**${REPO_POST_XP} XP** par repo posté. Et un bonus quand tes repos finissent dans le classement des meilleurs repos : 🥇 **${RANKING_BONUS_XP[0]}** · 🥈 **${RANKING_BONUS_XP[1]}** · 🥉 **${RANKING_BONUS_XP[2]}** XP.`,
+      },
+      { name: "🛠️ Bonus dev", value: devLine },
+      {
+        name: "🏅 Rôles",
+        value: `Un rôle par niveau, de **Niveau 1** à **Niveau ${MAX_ROLE_LEVEL}**. Il remplace le précédent à chaque montée de niveau.`,
+      },
+      {
+        name: "📊 Ton résumé",
+        value: "Clique sur le bouton ci-dessous : niveau, XP, progression et détail de ton activité (visible uniquement par toi).",
+      }
+    )
+    .setFooter({ text: guild.name, iconURL: guild.iconURL() || undefined });
+}
+
+function buildSummaryEmbed(member) {
+  const u = userOf(member.id);
+  const { level, into, needed } = levelFromXp(u.xp);
+  const rank =
+    Object.entries(state.users)
+      .sort((a, b) => b[1].xp - a[1].xp)
+      .findIndex(([id]) => id === member.id) + 1;
+  const nextRoleLevel = Math.min(level + 1, MAX_ROLE_LEVEL);
+  const hours = Math.floor(u.voiceMin / 60);
+  const mins = u.voiceMin % 60;
+
+  return new EmbedBuilder()
+    .setColor(isDev(member) ? 0xf1c40f : 0x5865f2)
+    .setAuthor({ name: member.displayName, iconURL: member.displayAvatarURL() })
+    .setTitle(`Niveau ${level}`)
+    .setDescription(`\`${progressBar(into, needed)}\`  **${into} / ${needed} XP** vers le niveau ${level + 1}`)
+    .addFields(
+      { name: "XP total", value: String(u.xp), inline: true },
+      { name: "Classement", value: rank ? `#${rank}` : "—", inline: true },
+      { name: "Prochain rôle", value: level >= MAX_ROLE_LEVEL ? "Niveau max atteint 🎖️" : `Niveau ${nextRoleLevel}`, inline: true },
+      {
+        name: "Ton activité",
+        value:
+          `💬 ${u.msgs} messages comptés\n` +
+          `🔊 ${hours} h ${mins} min en vocal\n` +
+          `💻 ${u.repos} repo(s) posté(s)\n` +
+          `🏆 ${u.rankXp} XP de bonus classement repos`,
+      },
+      {
+        name: "Bonus dev",
+        value: isDev(member) ? `Actif — ×${DEV_MULTIPLIER} sur tout ton XP 🛠️` : "Inactif",
+      }
+    );
+}
+
+// --- Message permanent du salon d'explication --------------------------------------------
+async function ensureInfoMessage(guild, channelId) {
+  const channel = await guild.channels.fetch(channelId).catch((err) => {
+    console.error(`[niveaux] Salon ${channelId} introuvable ou inaccessible :`, err);
+    return null;
+  });
+  if (!channel?.isTextBased()) return;
+
+  const payload = {
+    embeds: [buildInfoEmbed(guild)],
+    components: [
+      new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId(SUMMARY_BUTTON_ID).setLabel("Mon résumé").setEmoji("📊").setStyle(ButtonStyle.Primary)
+      ),
+    ],
+  };
+
+  if (state.infoMessageId) {
+    const existing = await channel.messages.fetch(state.infoMessageId).catch(() => null);
+    if (existing) {
+      await existing.edit(payload).catch((err) => console.error("[niveaux] Édition du message d'info impossible :", err));
+      return;
+    }
+  }
+  const sent = await channel.send(payload).catch((err) => {
+    console.error("[niveaux] Envoi du message d'info impossible :", err);
+    return null;
+  });
+  if (sent) {
+    state.infoMessageId = sent.id;
+    saveState();
+  }
+}
+
+// --- Démarrage ---------------------------------------------------------------------------------
+function startLevelsBot(modBot) {
+  if (!modBot?.client) return;
+  const client = modBot.client;
+  const infoChannelId = process.env.LEVELS_INFO_CHANNEL_ID || DEFAULT_INFO_CHANNEL_ID;
+  const devRoleId = process.env.DEV_ROLE || null;
+  if (!devRoleId) console.log("[niveaux] DEV_ROLE absent — pas de bonus ×2 pour les devs.");
+
+  loadState();
+
+  client.once("clientReady", async () => {
+    const guild = client.guilds.cache.first();
+    if (!guild) {
+      console.error("[niveaux] Aucun serveur trouvé — système de niveaux inactif.");
+      return;
+    }
+    ctx = { client, guild, devRoleId, announceChannelId: process.env.LEVELS_ANNOUNCE_CHANNEL_ID || null };
+
+    await ensureInfoMessage(guild, infoChannelId);
+
+    setInterval(() => voiceTick(guild).catch((err) => console.error("[niveaux] Tick vocal :", err)), 60 * 1000);
+    setInterval(() => dirty && saveState(), 30 * 1000);
+    console.log("[niveaux] Système de niveaux démarré.");
+  });
+
+  client.on("messageCreate", async (msg) => {
+    try {
+      if (!ctx || !msg.guild || msg.author.bot || !msg.member) return;
+      if (msg.content.trim().length < MSG_MIN_LENGTH) return;
+      const u = userOf(msg.author.id);
+      const now = Date.now();
+      if (now - u.lastMsgAt < MSG_COOLDOWN_MS) return;
+      u.lastMsgAt = now;
+      await addXp(msg.member, MSG_XP, (user) => {
+        user.msgs++;
+      });
+    } catch (err) {
+      console.error("[niveaux] messageCreate :", err);
+    }
+  });
+
+  client.on("interactionCreate", async (interaction) => {
+    try {
+      if (!interaction.isButton() || interaction.customId !== SUMMARY_BUTTON_ID) return;
+      const member = interaction.member;
+      if (!member || !ctx) {
+        await interaction.reply({ content: "Système de niveaux pas encore prêt, réessaie dans un instant.", flags: MessageFlags.Ephemeral });
+        return;
+      }
+      await interaction.reply({ embeds: [buildSummaryEmbed(member)], flags: MessageFlags.Ephemeral });
+    } catch (err) {
+      console.error("[niveaux] interactionCreate :", err);
+    }
+  });
+}
+
+module.exports = { startLevelsBot, awardRepoPost, awardRepoRanking };

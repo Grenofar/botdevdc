@@ -27,6 +27,7 @@ if (process.env.MOD_DISCORD_TOKEN) {
     require("./repo-flex-bot").startRepoFlexBot(modBot);
     require("./dev-role-bot").startDevRoleBot(modBot);
     require("./repo-store-bot").startRepoStoreBot(modBot);
+    require("./levels-bot").startLevelsBot(modBot);
     modBot.client.login(modBot.discordToken);
   }
 } else {
