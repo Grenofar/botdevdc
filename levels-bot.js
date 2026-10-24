@@ -34,6 +34,7 @@ const RANKING_BONUS_XP = [500, 300, 150]; // 1er, 2e, 3e du classement des repos
 const DEV_MULTIPLIER = 2;
 const MAX_ROLE_LEVEL = 30; // au-delà, la personne garde le rôle du niveau max
 const SUMMARY_BUTTON_ID = "levels_summary";
+const CLOSE_BUTTON_ID = "levels_close";
 
 const DATA_DIR = path.join(__dirname, "data");
 const DATA_FILE = path.join(DATA_DIR, "levels.json");
@@ -228,7 +229,7 @@ function progressBar(into, needed, size = 12) {
 
 function buildInfoEmbed(guild) {
   const devLine = ctx?.devRoleId
-    ? `Les membres avec le rôle <@&${ctx.devRoleId}> gagnent **×${DEV_MULTIPLIER} d'XP** sur tout (donc montent 2× plus vite).`
+    ? `Si tu as le rôle <@&${ctx.devRoleId}>, tu gagnes **×${DEV_MULTIPLIER} d'XP** sur tout (messages, vocal, repos) et tu montes donc 2× plus vite.`
     : "Un bonus ×2 existe pour le rôle dev (non configuré pour l'instant).";
   return new EmbedBuilder()
     .setColor(0x5865f2)
@@ -256,7 +257,7 @@ function buildInfoEmbed(guild) {
       },
       {
         name: "📊 Ton résumé",
-        value: "Clique sur le bouton ci-dessous : niveau, XP, progression et détail de ton activité (visible uniquement par toi).",
+        value: "Clique sur **Récap** ci-dessous : ton niveau, ton XP, tes heures de vocal, tes messages envoyés et tes repos. Visible uniquement par toi, avec un bouton **Fermer** pour le masquer.",
       }
     )
     .setFooter({ text: guild.name, iconURL: guild.iconURL() || undefined });
@@ -309,7 +310,7 @@ async function ensureInfoMessage(guild, channelId) {
     embeds: [buildInfoEmbed(guild)],
     components: [
       new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId(SUMMARY_BUTTON_ID).setLabel("Mon résumé").setEmoji("📊").setStyle(ButtonStyle.Primary)
+        new ButtonBuilder().setCustomId(SUMMARY_BUTTON_ID).setLabel("Récap").setEmoji("📊").setStyle(ButtonStyle.Primary)
       ),
     ],
   };
@@ -335,7 +336,8 @@ async function ensureInfoMessage(guild, channelId) {
 function startLevelsBot(modBot) {
   if (!modBot?.client) return;
   const client = modBot.client;
-  const infoChannelId = process.env.LEVELS_INFO_CHANNEL_ID || DEFAULT_INFO_CHANNEL_ID;
+  const infoChannelId = process.env.LEVEL_CHANNEL || DEFAULT_INFO_CHANNEL_ID;
+  if (!process.env.LEVEL_CHANNEL) console.log("[niveaux] LEVEL_CHANNEL absent — salon par défaut utilisé.");
   const devRoleId = process.env.DEV_ROLE || null;
   if (!devRoleId) console.log("[niveaux] DEV_ROLE absent — pas de bonus ×2 pour les devs.");
 
@@ -374,13 +376,30 @@ function startLevelsBot(modBot) {
 
   client.on("interactionCreate", async (interaction) => {
     try {
-      if (!interaction.isButton() || interaction.customId !== SUMMARY_BUTTON_ID) return;
+      if (!interaction.isButton()) return;
+
+      if (interaction.customId === CLOSE_BUTTON_ID) {
+        // Supprime le récap éphémère de celui qui clique.
+        await interaction.deferUpdate();
+        await interaction.deleteReply();
+        return;
+      }
+
+      if (interaction.customId !== SUMMARY_BUTTON_ID) return;
       const member = interaction.member;
       if (!member || !ctx) {
         await interaction.reply({ content: "Système de niveaux pas encore prêt, réessaie dans un instant.", flags: MessageFlags.Ephemeral });
         return;
       }
-      await interaction.reply({ embeds: [buildSummaryEmbed(member)], flags: MessageFlags.Ephemeral });
+      await interaction.reply({
+        embeds: [buildSummaryEmbed(member)],
+        components: [
+          new ActionRowBuilder().addComponents(
+            new ButtonBuilder().setCustomId(CLOSE_BUTTON_ID).setLabel("Fermer").setEmoji("✖️").setStyle(ButtonStyle.Secondary)
+          ),
+        ],
+        flags: MessageFlags.Ephemeral,
+      });
     } catch (err) {
       console.error("[niveaux] interactionCreate :", err);
     }
