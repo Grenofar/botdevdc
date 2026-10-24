@@ -54,3 +54,14 @@ ici on mets les idées, ce qui a été fais, quannd, et proposeition, genre ajou
 ---
 
 ## 📌 4. CHECKLISTS DE DÉPLOIEMENT
+changer js bot 
+push git 
+C'est tout !
+
+
+
+
+
+
+info supplémentaire ; 
+- ajouter des salon dev jeu etc 
