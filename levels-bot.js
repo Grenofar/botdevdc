@@ -32,7 +32,7 @@ const VOICE_XP_PER_MIN = 6;
 const REPO_POST_XP = 150;
 const RANKING_BONUS_XP = [500, 300, 150]; // 1er, 2e, 3e du classement des repos
 const DEV_MULTIPLIER = 2;
-const MAX_ROLE_LEVEL = 30; // au-delà, la personne garde le rôle du niveau max
+const MAX_ROLE_LEVEL = Math.max(1, parseInt(process.env.LEVEL_MAX_ROLE, 10) || 30); // au-delà, la personne garde le rôle du niveau max
 const SUMMARY_BUTTON_ID = "levels_summary";
 const CLOSE_BUTTON_ID = "levels_close";
 
@@ -130,6 +130,30 @@ async function syncLevelRole(member, level) {
   const stale = member.roles.cache.filter((r) => r.id !== role.id && levelRoleIds.has(r.id));
   if (stale.size) await member.roles.remove([...stale.keys()], "Changement de niveau");
   if (!member.roles.cache.has(role.id)) await member.roles.add(role, "Changement de niveau");
+}
+
+// Au démarrage : remet le bon rôle à chaque personne qui a déjà de l'XP
+// (rôle supprimé à la main, bot resté éteint, etc.). Ne touche à rien si tout est déjà bon.
+async function resyncAllRoles(guild) {
+  try {
+    await guild.members.fetch();
+  } catch (err) {
+    console.error("[niveaux] Impossible de charger les membres pour resynchroniser les rôles :", err);
+    return;
+  }
+  for (const [userId, u] of Object.entries(state.users)) {
+    const level = Math.min(levelFromXp(u.xp).level, MAX_ROLE_LEVEL);
+    if (level < 1) continue;
+    const member = guild.members.cache.get(userId);
+    if (!member) continue;
+    const expected = state.roles[level];
+    if (expected && member.roles.cache.has(expected)) continue;
+    try {
+      await syncLevelRole(member, level);
+    } catch (err) {
+      console.error(`[niveaux] Resynchronisation du rôle impossible pour ${userId} :`, err);
+    }
+  }
 }
 
 // --- Attribution d'XP ----------------------------------------------------------
@@ -352,6 +376,7 @@ function startLevelsBot(modBot) {
     ctx = { client, guild, devRoleId, announceChannelId: process.env.LEVELS_ANNOUNCE_CHANNEL_ID || null };
 
     await ensureInfoMessage(guild, infoChannelId);
+    resyncAllRoles(guild).catch((err) => console.error("[niveaux] resyncAllRoles :", err));
 
     setInterval(() => voiceTick(guild).catch((err) => console.error("[niveaux] Tick vocal :", err)), 60 * 1000);
     setInterval(() => dirty && saveState(), 30 * 1000);
