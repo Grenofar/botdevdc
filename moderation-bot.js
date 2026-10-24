@@ -26,7 +26,6 @@ const BAN_THRESHOLD = 3;
 const STRIKES_FILE = "moderation-strikes.json";
 const STATE_FILE = "moderation-state.json";
 const QUARANTINE_CHANNEL_NAME = "quarantaine";
-const TEMP_VOICE_EMPTY_DELETE_DELAY_MS = 15_000;
 const PANEL_TITLE = "🛡️ Panneau modération";
 const PANEL_BAN_ID = "mod_panel_ban";
 const PANEL_BAN_SELECT_ID = "mod_panel_ban_select";
@@ -143,24 +142,17 @@ function startModerationBot() {
     ],
   });
 
-  // Supprime un salon vocal temporaire ~15s après qu'il soit redevenu vide
-  // — relit l'état en direct au moment où le délai expire (pas l'état figé
-  // au moment de l'appel), pour ne pas supprimer un salon que quelqu'un a
-  // rejoint entre-temps.
+  // Supprime un salon vocal temporaire dès qu'il est vide. Appelé depuis
+  // voiceStateUpdate, dont le cache est déjà à jour au moment de l'événement :
+  // channel.members reflète donc l'état APRÈS le départ (pas besoin d'attendre
+  // ni de refaire une requête). Aucun délai : un salon quitté par tout le monde
+  // disparaît immédiatement.
   function scheduleTempVoiceCleanup(channel) {
-    setTimeout(async () => {
-      const fresh = await channel.guild.channels.fetch(channel.id).catch(() => null);
-      if (!fresh) {
-        tempVoiceOwners.delete(channel.id);
-        return;
-      }
-      if (fresh.members.size === 0) {
-        tempVoiceOwners.delete(fresh.id);
-        await fresh.delete().catch((err) => {
-          console.error("[modération] Échec suppression salon vocal temporaire :", err);
-        });
-      }
-    }, TEMP_VOICE_EMPTY_DELETE_DELAY_MS);
+    if (channel.members.size > 0) return;
+    tempVoiceOwners.delete(channel.id);
+    channel.delete("Salon vocal temporaire vide").catch((err) => {
+      console.error("[modération] Échec suppression salon vocal temporaire :", err);
+    });
   }
 
   // Salon où les personnes en quarantaine peuvent plaider leur cas — créé
@@ -584,7 +576,7 @@ function startModerationBot() {
     }
 
     // Quelqu'un quitte un salon vocal temporaire (ou le serveur vocal
-    // entièrement) : si ça le laisse vide, programme sa suppression.
+    // entièrement, ou se fait kick) : si ça le laisse vide, il est supprimé aussitôt.
     if (oldState.channelId && oldState.channelId !== newState.channelId && tempVoiceOwners.has(oldState.channelId)) {
       const leftChannel =
         oldState.channel ?? (await oldState.guild.channels.fetch(oldState.channelId).catch(() => null));
