@@ -25,6 +25,7 @@ if (process.env.MOD_DISCORD_TOKEN) {
     require("./antiraid-bot").startAntiRaidBot(modBot);
     require("./events-bot").startEventsBot(modBot);
     require("./repo-flex-bot").startRepoFlexBot(modBot);
+    require("./dev-role-bot").startDevRoleBot(modBot);
     modBot.client.login(modBot.discordToken);
   }
 } else {
