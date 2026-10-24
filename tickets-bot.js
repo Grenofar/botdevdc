@@ -37,6 +37,9 @@ const STAFF_PICK_ID = "tickets_staff_pick";
 const STAFF_CLOSE_PREFIX = "tickets_staff_close:";
 const STAFF_COOLDOWN_PREFIX = "tickets_staff_cd:";
 const STAFF_BOTH_PREFIX = "tickets_staff_both:";
+// Le bouton "Avertissements" réutilise l'ID géré par moderation-bot.js (même
+// client Discord partagé) : la logique vit à un seul endroit.
+const WARN_OPEN_ID = "mod_warn_open";
 const STAFF_CD_USER_ID = "tickets_staff_cd_user";
 const STAFF_CD_SEARCH_ID = "tickets_staff_cd_search";
 const STAFF_CD_MODAL_ID = "tickets_staff_cd_modal";
@@ -98,12 +101,14 @@ function buildStaffPanelMessage(openTickets = []) {
     .setDescription(
       `**Tickets ouverts (${openTickets.length})**\n${list}\n\n` +
         "🛠️ **Gérer les tickets ouverts** : choisir un ticket, puis le fermer et/ou lever le délai de la personne.\n" +
+        "⚠️ **Avertissements** : voir, ajouter ou retirer les avertissements d'un membre (ban à 3).\n" +
         "⏱️ **Lever le délai d'un membre** : n'importe quel membre du serveur, même s'il n'a jamais pris de ticket. " +
         "Tape son pseudo dans le menu ci-dessous, ou utilise **Chercher un membre** (pseudo ou ID)."
     );
   const buttonRow = new ActionRowBuilder().addComponents(
     new ButtonBuilder().setCustomId(STAFF_MANAGE_ID).setLabel("Gérer les tickets ouverts").setEmoji("🛠️").setStyle(ButtonStyle.Primary),
-    new ButtonBuilder().setCustomId(STAFF_CD_SEARCH_ID).setLabel("Chercher un membre").setEmoji("🔎").setStyle(ButtonStyle.Secondary)
+    new ButtonBuilder().setCustomId(STAFF_CD_SEARCH_ID).setLabel("Chercher un membre").setEmoji("🔎").setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId(WARN_OPEN_ID).setLabel("Avertissements").setEmoji("⚠️").setStyle(ButtonStyle.Secondary)
   );
   const userRow = new ActionRowBuilder().addComponents(
     new UserSelectMenuBuilder()

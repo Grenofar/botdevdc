@@ -34,6 +34,22 @@ const PANEL_UNBAN_ID = "mod_panel_unban";
 const PANEL_UNBAN_MODAL_ID = "mod_panel_unban_modal";
 const PANEL_UNBAN_INPUT_ID = "mod_panel_unban_input";
 const PANEL_LIFT_QUARANTINE_ID = "mod_panel_lift_quarantine";
+// Gestion des avertissements (voir / ajouter / retirer) : partagée entre le
+// panneau modération et le panneau staff des tickets (qui réutilise
+// WARN_OPEN_ID tel quel — le handler vit ici, sur le client commun).
+const WARN_OPEN_ID = "mod_warn_open";
+const WARN_USER_ID = "mod_warn_user";
+const WARN_SEARCH_ID = "mod_warn_search";
+const WARN_SEARCH_MODAL_ID = "mod_warn_search_modal";
+const WARN_SEARCH_INPUT_ID = "mod_warn_search_input";
+const WARN_PICK_ID = "mod_warn_pick";
+const WARN_BACK_ID = "mod_warn_back";
+const WARN_ADD_PREFIX = "mod_warn_add:";
+const WARN_ADD_MODAL_PREFIX = "mod_warn_addm:";
+const WARN_REASON_INPUT_ID = "mod_warn_reason";
+const WARN_REMOVE_PREFIX = "mod_warn_rem:";
+const WARN_RESET_PREFIX = "mod_warn_reset:";
+const WARN_LIST_MAX_LINES = 20;
 const TEMP_RENAME_ID = "mod_temp_rename";
 const TEMP_RENAME_MODAL_ID = "mod_temp_rename_modal";
 const TEMP_RENAME_INPUT_ID = "mod_temp_rename_input";
@@ -290,6 +306,92 @@ function startModerationBot() {
     return Boolean(interaction.memberPermissions?.has(perm));
   }
 
+  // --- Avertissements : lecture/modification du compteur ---
+  function getStrikes(userId) {
+    return strikesByUser.get(userId) ?? 0;
+  }
+
+  function listStrikes() {
+    return [...strikesByUser.entries()].filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
+  }
+
+  function setStrikes(userId, count) {
+    if (count <= 0) strikesByUser.delete(userId);
+    else strikesByUser.set(userId, count);
+    persistStrikes();
+  }
+
+  // Staff autorisé : permission Bannir des membres, ou rôle staff des tickets
+  // (même rôle que celui qui gère le panneau des tickets).
+  function canManageWarnings(interaction) {
+    return (
+      hasPerm(interaction, PermissionFlagsBits.BanMembers) ||
+      Boolean(quarantineStaffRoleId && interaction.member?.roles?.cache?.has(quarantineStaffRoleId))
+    );
+  }
+
+  function buildWarnHome() {
+    const all = listStrikes();
+    const shown = all.slice(0, WARN_LIST_MAX_LINES);
+    let list = shown.length ? shown.map(([id, n]) => `• <@${id}> — **${n}/${BAN_THRESHOLD}**`).join("\n") : "_Aucun membre n'a d'avertissement._";
+    if (all.length > shown.length) list += `\n… et ${all.length - shown.length} autre(s).`;
+    const embed = new EmbedBuilder()
+      .setColor(0xfee75c)
+      .setTitle("⚠️ Avertissements")
+      .setDescription(
+        `**Membres avertis (${all.length})**\n${list}\n\n` +
+          `Choisis un membre dans le menu (tape son pseudo pour chercher), ou utilise **Chercher un membre** (pseudo ou ID). ` +
+          `À ${BAN_THRESHOLD} avertissements, la personne est bannie.`
+      );
+    return {
+      embeds: [embed],
+      components: [
+        new ActionRowBuilder().addComponents(
+          new UserSelectMenuBuilder().setCustomId(WARN_USER_ID).setPlaceholder("Choisir un membre…").setMinValues(1).setMaxValues(1)
+        ),
+        new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId(WARN_SEARCH_ID).setLabel("Chercher un membre").setEmoji("🔎").setStyle(ButtonStyle.Secondary)
+        ),
+      ],
+      content: "",
+    };
+  }
+
+  function buildWarnMember(userId, note) {
+    const count = getStrikes(userId);
+    const wouldBan = count + 1 >= BAN_THRESHOLD;
+    const embed = new EmbedBuilder()
+      .setColor(count > 0 ? 0xfee75c : 0x57f287)
+      .setTitle("⚠️ Avertissements")
+      .setDescription(`<@${userId}> (\`${userId}\`)\n\nAvertissements : **${count}/${BAN_THRESHOLD}**`);
+    return {
+      content: note ?? "",
+      embeds: [embed],
+      components: [
+        new ActionRowBuilder().addComponents(
+          new ButtonBuilder()
+            .setCustomId(`${WARN_ADD_PREFIX}${userId}`)
+            .setLabel(wouldBan ? "Ajouter (= bannissement)" : "Ajouter")
+            .setEmoji("➕")
+            .setStyle(wouldBan ? ButtonStyle.Danger : ButtonStyle.Primary),
+          new ButtonBuilder()
+            .setCustomId(`${WARN_REMOVE_PREFIX}${userId}`)
+            .setLabel("Retirer 1")
+            .setEmoji("➖")
+            .setStyle(ButtonStyle.Success)
+            .setDisabled(count === 0),
+          new ButtonBuilder()
+            .setCustomId(`${WARN_RESET_PREFIX}${userId}`)
+            .setLabel("Remettre à zéro")
+            .setEmoji("🧹")
+            .setStyle(ButtonStyle.Secondary)
+            .setDisabled(count === 0),
+          new ButtonBuilder().setCustomId(WARN_BACK_ID).setLabel("Retour").setEmoji("⬅️").setStyle(ButtonStyle.Secondary)
+        ),
+      ],
+    };
+  }
+
   // Panneau de boutons pour le salon admin — alternative aux commandes
   // slash, pas un remplacement : `/ban-liste`, `/deban` et
   // `/quarantaine-lever` restent disponibles partout. Le menu "lever
@@ -307,6 +409,7 @@ function startModerationBot() {
           "🔨 **Bannir** — choisis un membre dans le menu à bannir directement.\n" +
           "📋 **Liste des bannis** — affiche les membres actuellement bannis.\n" +
           "🔓 **Débannir** — ouvre une fenêtre pour entrer l'ID à débannir.\n" +
+          "⚠️ **Avertissements** — voir, ajouter ou retirer les avertissements d'un membre.\n" +
           (quarantineRoleId
             ? "🔓 **Lever une quarantaine** — choisis un membre dans le menu ci-dessous.\n\n"
             : "\n") +
@@ -328,7 +431,8 @@ function startModerationBot() {
         .setCustomId(PANEL_UNBAN_ID)
         .setLabel("Débannir")
         .setEmoji("🔓")
-        .setStyle(ButtonStyle.Danger)
+        .setStyle(ButtonStyle.Danger),
+      new ButtonBuilder().setCustomId(WARN_OPEN_ID).setLabel("Avertissements").setEmoji("⚠️").setStyle(ButtonStyle.Secondary)
     );
     const components = [row1];
 
@@ -348,7 +452,11 @@ function startModerationBot() {
   async function ensurePanelPosted(channel) {
     if (modState.panelMessageId) {
       const existing = await channel.messages.fetch(modState.panelMessageId).catch(() => null);
-      if (existing) return;
+      if (existing) {
+        // Met à jour le panneau existant (nouveaux boutons).
+        await existing.edit(buildModerationPanel()).catch(() => {});
+        return;
+      }
     }
     const sent = await channel.send(buildModerationPanel()).catch((err) => {
       console.error("[modération] Impossible de poster le panneau automatiquement :", err);
@@ -1017,6 +1125,144 @@ function startModerationBot() {
         }
         await doLiftQuarantine(interaction, interaction.users.first());
         return;
+      }
+
+      // --- Avertissements : voir / ajouter / retirer (panneau modération + panneau tickets) ---
+      const warnId = interaction.customId ?? "";
+      if (warnId.startsWith("mod_warn_")) {
+        if (!canManageWarnings(interaction)) {
+          await interaction.reply({ content: "Réservé au staff.", ephemeral: true });
+          return;
+        }
+        const staffName = interaction.user.tag ?? interaction.user.username;
+
+        if (interaction.isButton() && warnId === WARN_OPEN_ID) {
+          await interaction.reply({ ...buildWarnHome(), ephemeral: true });
+          return;
+        }
+        if (interaction.isButton() && warnId === WARN_BACK_ID) {
+          await interaction.update(buildWarnHome());
+          return;
+        }
+        if (interaction.isUserSelectMenu() && warnId === WARN_USER_ID) {
+          await interaction.update(buildWarnMember(interaction.values[0]));
+          return;
+        }
+        if (interaction.isStringSelectMenu() && warnId === WARN_PICK_ID) {
+          await interaction.update(buildWarnMember(interaction.values[0]));
+          return;
+        }
+
+        if (interaction.isButton() && warnId === WARN_SEARCH_ID) {
+          const modal = new ModalBuilder()
+            .setCustomId(WARN_SEARCH_MODAL_ID)
+            .setTitle("Chercher un membre")
+            .addComponents(
+              new ActionRowBuilder().addComponents(
+                new TextInputBuilder()
+                  .setCustomId(WARN_SEARCH_INPUT_ID)
+                  .setLabel("Pseudo, mention ou ID du membre")
+                  .setStyle(TextInputStyle.Short)
+                  .setMaxLength(100)
+                  .setRequired(true)
+              )
+            );
+          await interaction.showModal(modal);
+          return;
+        }
+        if (interaction.isModalSubmit() && warnId === WARN_SEARCH_MODAL_ID) {
+          const query = interaction.fields.getTextInputValue(WARN_SEARCH_INPUT_ID).trim();
+          const respond = (payload) =>
+            interaction.isFromMessage() ? interaction.update(payload) : interaction.reply({ ...payload, ephemeral: true });
+          const idMatch = query.match(/^<@!?(\d{15,25})>$/) ?? query.match(/^(\d{15,25})$/);
+          if (idMatch) {
+            await respond(buildWarnMember(idMatch[1]));
+            return;
+          }
+          const results = await interaction.guild.members
+            .search({ query: query.replace(/^@/, ""), limit: 25 })
+            .catch((err) => {
+              console.error("[modération] Recherche de membre impossible :", err.message);
+              return null;
+            });
+          const found = results ? [...results.values()].filter((m) => !m.user.bot) : [];
+          if (found.length === 0) {
+            await respond({ ...buildWarnHome(), content: "Aucun membre trouvé. Essaie un autre pseudo ou l'ID." });
+            return;
+          }
+          if (found.length === 1) {
+            await respond(buildWarnMember(found[0].id));
+            return;
+          }
+          const select = new StringSelectMenuBuilder()
+            .setCustomId(WARN_PICK_ID)
+            .setPlaceholder("Plusieurs membres trouvés — choisis")
+            .addOptions(
+              found.slice(0, 25).map((m) => ({
+                label: (m.displayName ?? m.user.username).slice(0, 100),
+                description: `@${m.user.username}`.slice(0, 100),
+                value: m.id,
+              }))
+            );
+          await respond({
+            content: `${found.length} membres correspondent :`,
+            embeds: [],
+            components: [new ActionRowBuilder().addComponents(select)],
+          });
+          return;
+        }
+
+        // Ajout : demande un motif, puis passe par applyStrike (même compteur,
+        // même MP, ban au seuil) pour ne jamais diverger des avertissements automatiques.
+        if (interaction.isButton() && warnId.startsWith(WARN_ADD_PREFIX)) {
+          const userId = warnId.slice(WARN_ADD_PREFIX.length);
+          const modal = new ModalBuilder()
+            .setCustomId(`${WARN_ADD_MODAL_PREFIX}${userId}`)
+            .setTitle("Ajouter un avertissement")
+            .addComponents(
+              new ActionRowBuilder().addComponents(
+                new TextInputBuilder()
+                  .setCustomId(WARN_REASON_INPUT_ID)
+                  .setLabel("Motif (envoyé à la personne en MP)")
+                  .setStyle(TextInputStyle.Paragraph)
+                  .setMaxLength(300)
+                  .setRequired(false)
+              )
+            );
+          await interaction.showModal(modal);
+          return;
+        }
+        if (interaction.isModalSubmit() && warnId.startsWith(WARN_ADD_MODAL_PREFIX)) {
+          const userId = warnId.slice(WARN_ADD_MODAL_PREFIX.length);
+          const typed = interaction.fields.getTextInputValue(WARN_REASON_INPUT_ID).trim();
+          const reason = typed || "Avertissement donné par le staff";
+          const outcome = await applyStrike({ guildId: interaction.guild.id, userId, reason: `${reason} (par ${staffName})` });
+          let note;
+          if (!outcome) note = "❌ Impossible d'ajouter l'avertissement.";
+          else if (outcome.banned) note = `🔨 <@${userId}> a atteint ${outcome.strikes}/${outcome.threshold} : banni.`;
+          else note = `➕ Avertissement ajouté (${outcome.strikes}/${outcome.threshold})${outcome.dmSent ? "" : " — MP fermés, la personne n'a pas été prévenue"}.`;
+          console.log(`[modération] ${staffName} a ajouté un avertissement à ${userId} (${reason}).`);
+          const payload = buildWarnMember(userId, note);
+          if (interaction.isFromMessage()) await interaction.update(payload);
+          else await interaction.reply({ ...payload, ephemeral: true });
+          return;
+        }
+
+        if (interaction.isButton() && warnId.startsWith(WARN_REMOVE_PREFIX)) {
+          const userId = warnId.slice(WARN_REMOVE_PREFIX.length);
+          const before = getStrikes(userId);
+          setStrikes(userId, before - 1);
+          console.log(`[modération] ${staffName} a retiré un avertissement à ${userId} (${before} → ${getStrikes(userId)}).`);
+          await interaction.update(buildWarnMember(userId, before > 0 ? "➖ Un avertissement retiré." : undefined));
+          return;
+        }
+        if (interaction.isButton() && warnId.startsWith(WARN_RESET_PREFIX)) {
+          const userId = warnId.slice(WARN_RESET_PREFIX.length);
+          setStrikes(userId, 0);
+          console.log(`[modération] ${staffName} a remis à zéro les avertissements de ${userId}.`);
+          await interaction.update(buildWarnMember(userId, "🧹 Avertissements remis à zéro."));
+          return;
+        }
       }
 
       // --- Commandes slash ---
