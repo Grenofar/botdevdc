@@ -100,8 +100,9 @@ function startRepoFlexBot(modBot) {
 
   let submitChannelId, topChannelId, geminiApiKey;
   try {
-    submitChannelId = requireEnv("REPO_FLEX_CHANNEL_ID");
-    topChannelId = requireEnv("REPO_FLEX_TOP_CHANNEL_ID");
+    // Accepte aussi les noms sans "_ID" (REPO_FLEX_CHANNEL / REPO_FLEX_TOP_CHANNEL).
+    submitChannelId = process.env.REPO_FLEX_CHANNEL_ID || process.env.REPO_FLEX_CHANNEL || requireEnv("REPO_FLEX_CHANNEL_ID");
+    topChannelId = process.env.REPO_FLEX_TOP_CHANNEL_ID || process.env.REPO_FLEX_TOP_CHANNEL || requireEnv("REPO_FLEX_TOP_CHANNEL_ID");
     geminiApiKey = requireEnv("GEMINI_API_KEY");
   } catch (err) {
     console.error(`[repo-flex] ${err.message} — flex GitHub désactivé.`);
