@@ -288,7 +288,10 @@ push — il faut recliquer sur Sync à chaque mise à jour.
 
 ## Utilisation
 
-**Modération** : automatique sur tout le serveur, rien à faire. ⚠️ La
+**Modération** : automatique sur tout le serveur, rien à faire. Les
+**messages modifiés** sont re-vérifiés (anti-phishing + ton) comme les
+nouveaux — limite : seuls les messages reçus depuis le dernier démarrage du
+bot sont suivis (cache discord.js). ⚠️ La
 modération de ton (insultes/harcèlement/propos haineux et abus des bots)
 **nécessite `GEMINI_API_KEY`** — sans cette clé, le bot tourne quand même
 mais seul l'anti-scam/phishing ci-dessous reste actif. Avec la clé : 1ʳᵉ

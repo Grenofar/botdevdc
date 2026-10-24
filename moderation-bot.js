@@ -584,10 +584,14 @@ function startModerationBot() {
     }
   });
 
-  client.on("messageCreate", async (message) => {
+  // Logique de modération d'un message, partagée entre l'envoi initial
+  // (messageCreate) et les modifications (messageUpdate) : sans ça, il
+  // suffisait d'envoyer un message anodin puis de l'éditer pour contourner
+  // l'anti-phishing et la modération de ton.
+  async function moderateMessage(message) {
     if (message.author.bot) return;
     if (!message.guild) return;
-    if (!message.content.trim()) return;
+    if (!message.content?.trim()) return;
 
     // Scam/phishing : ne touche pas au compteur d'avertissements classique
     // (pas une "erreur" au sens de la modération de ton habituelle). Si un
@@ -674,6 +678,26 @@ function startModerationBot() {
       await message.channel
         .send(`${message.author} (MP fermés, avertissement ici) ${warningText}`)
         .catch(() => {});
+    }
+  }
+
+  client.on("messageCreate", (message) => {
+    moderateMessage(message).catch((err) => console.error("[modération] Erreur messageCreate :", err));
+  });
+
+  // Seuls les messages encore en cache (reçus depuis le démarrage du bot,
+  // ~200 par salon) déclenchent messageUpdate — pas de Partials ici pour ne
+  // pas changer le comportement des autres bots qui partagent ce Client.
+  client.on("messageUpdate", async (oldMessage, newMessage) => {
+    try {
+      // Discord émet aussi messageUpdate quand il ajoute un aperçu de lien :
+      // on ne reprend que les vrais changements de texte.
+      if (oldMessage.content === newMessage.content) return;
+      const message = newMessage.partial ? await newMessage.fetch().catch(() => null) : newMessage;
+      if (!message) return;
+      await moderateMessage(message);
+    } catch (err) {
+      console.error("[modération] Erreur messageUpdate :", err);
     }
   });
 
