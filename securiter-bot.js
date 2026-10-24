@@ -7,7 +7,10 @@
  * il construit son propre Client et appelle login() lui-même.
  *
  * Protections :
- *  1. Anti-bot      — tout bot qui rejoint sans être dans la liste blanche est banni.
+ *  1. Anti-bot      — tout bot qui rejoint sans être dans la liste blanche est mis en
+ *                     QUARANTAINE (rôle MOD_QUARANTINE_ROLE_ID + permissions du bot mises
+ *                     à zéro) avec boutons Autoriser / Bannir pour le staff. Sans
+ *                     MOD_QUARANTINE_ROLE_ID, ou si la quarantaine échoue : ban direct.
  *  2. Anti-spam     — flood, messages dupliqués, mentions en masse.
  *  3. Anti-lookup   — liens d'IP logger, doxxing, « lookup » visant une personne (règles).
  *  4. IA (Gemini)   — classification des messages suspects (arnaques/phishing, doxxing)
@@ -23,6 +26,7 @@
  *   SECURE_DISCORD_TOKEN        (obligatoire) token de l'application Securiter Bot
  *   SECURE_LOG_CHANNEL_ID       (optionnel)   salon où poster les sanctions
  *   SECURE_ALLOWED_BOT_IDS      (optionnel)   IDs de bots autorisés, séparés par des virgules
+ *   MOD_QUARANTINE_ROLE_ID      (optionnel)   rôle de quarantaine (déjà utilisé par la modération)
  *   SECURE_EXEMPT_ROLE_ID       (optionnel)   rôle exempté de l'anti-spam / anti-lookup / IA
  *   SECURE_SPAM_TIMEOUT_MIN     (optionnel)   durée du timeout anti-spam, défaut 10
  *   SECURE_LOOKUP_TIMEOUT_MIN   (optionnel)   durée du timeout anti-lookup / IA, défaut 60
@@ -34,13 +38,18 @@
  * Portail développeur : activer "Server Members Intent" ET "Message Content Intent".
  * Permissions recommandées (moins risqué qu'Administrator) : View Channels, Send Messages,
  * Embed Links, Read Message History, Manage Messages, Moderate Members, Ban Members,
- * View Audit Log.
+ * Manage Roles, View Audit Log. Le rôle du Securiter Bot doit être AU-DESSUS du rôle de
+ * quarantaine et des rôles des bots qu'il neutralise.
  */
 
 const {
   Client,
   GatewayIntentBits,
   EmbedBuilder,
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  MessageFlags,
   AuditLogEvent,
   PermissionsBitField,
 } = require("discord.js");
@@ -141,6 +150,7 @@ function startSecuriterBot() {
       .filter(Boolean)
   );
   const logChannelId = process.env.SECURE_LOG_CHANNEL_ID || null;
+  const quarantineRoleId = process.env.MOD_QUARANTINE_ROLE_ID || null;
   const exemptRoleId = process.env.SECURE_EXEMPT_ROLE_ID || null;
   const spamTimeoutMs = toMinutesMs(process.env.SECURE_SPAM_TIMEOUT_MIN, 10);
   const lookupTimeoutMs = toMinutesMs(process.env.SECURE_LOOKUP_TIMEOUT_MIN, 60);
@@ -175,7 +185,9 @@ function startSecuriterBot() {
     );
     if (allowedBotIds.size === 0) {
       console.log(
-        "[sécurité] SECURE_ALLOWED_BOT_IDS vide — tout bot qui rejoint sera banni (sauf Securiter Bot lui-même)."
+        `[sécurité] SECURE_ALLOWED_BOT_IDS vide — tout bot qui rejoint sera ${
+          quarantineRoleId ? "mis en quarantaine" : "banni"
+        } (sauf Securiter Bot lui-même).`
       );
     }
   });
@@ -192,11 +204,11 @@ function startSecuriterBot() {
     }
   }
 
-  async function sendLog(embed) {
+  async function sendLog(embed, components = []) {
     const channel = await resolveLogChannel();
     if (!channel?.isTextBased()) return;
     try {
-      await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
+      await channel.send({ embeds: [embed], components, allowedMentions: { parse: [] } });
     } catch (err) {
       console.error("[sécurité] Envoi du log impossible :", err.message);
     }
@@ -289,6 +301,40 @@ function startSecuriterBot() {
     );
   }
 
+  // ─── Quarantaine d'un bot ────────────────────────────────────────────────
+
+  /**
+   * Un rôle de quarantaine seul ne suffit pas pour un bot : son rôle « géré » (créé par
+   * l'invitation) garde ses permissions, et un bot Administrator ignore les restrictions
+   * de salons. On met donc d'abord les permissions de ce rôle à zéro, puis on pose le rôle
+   * de quarantaine. Les permissions d'origine sont renvoyées pour pouvoir les rétablir.
+   */
+  async function quarantineBot(member, quarantineRole) {
+    const managedRole = member.roles.cache.find((r) => r.managed) ?? null;
+    let originalPerms = 0n;
+
+    if (managedRole) {
+      if (!managedRole.editable) {
+        throw new Error("rôle du bot non modifiable (le rôle du Securiter Bot est trop bas ?)");
+      }
+      originalPerms = managedRole.permissions.bitfield;
+      await managedRole.setPermissions(0n, "[Securiter Bot] Quarantaine d'un bot non autorisé");
+    }
+
+    await member.roles.add(quarantineRole, "[Securiter Bot] Bot non autorisé en quarantaine");
+
+    const others = member.roles.cache.filter(
+      (r) => !r.managed && r.id !== member.guild.id && r.id !== quarantineRole.id && r.editable
+    );
+    if (others.size > 0) {
+      await member.roles
+        .remove(others, "[Securiter Bot] Quarantaine")
+        .catch((err) => console.error("[sécurité] Retrait des autres rôles impossible :", err.message));
+    }
+
+    return { managedRole, originalPerms };
+  }
+
   // ─── IA : garde-fous autour de l'appel ───────────────────────────────────
 
   function aiAllowed() {
@@ -324,33 +370,157 @@ function startSecuriterBot() {
     if (member.id === client.user.id) return;
     if (allowedBotIds.has(member.id)) return;
 
-    let banned = false;
-    try {
-      await member.ban({ reason: "[Securiter Bot] Bot non autorisé" });
-      banned = true;
-    } catch (err) {
-      console.error(`[sécurité] Ban du bot ${member.user.tag} impossible :`, err.message);
+    const guild = member.guild;
+    const quarantineRole = quarantineRoleId
+      ? (guild.roles.cache.get(quarantineRoleId) ??
+        (await guild.roles.fetch(quarantineRoleId).catch(() => null)))
+      : null;
+    if (quarantineRoleId && !quarantineRole) {
+      console.error(`[sécurité] MOD_QUARANTINE_ROLE_ID ${quarantineRoleId} introuvable — ban direct.`);
     }
 
-    // Qui l'a ajouté ? (best-effort — l'entrée d'audit existe toujours après le ban)
+    // 1) Quarantaine si possible, 2) sinon ban : un bot inconnu qui reste en place avec
+    //    des permissions est plus dangereux qu'un bot banni par excès de prudence.
+    let mode = null; // "quarantine" | "ban" | null (rien n'a marché)
+    let quarantine = null;
+    let failure = null;
+
+    if (quarantineRole) {
+      try {
+        quarantine = await quarantineBot(member, quarantineRole);
+        mode = "quarantine";
+      } catch (err) {
+        failure = err.message;
+        console.error(`[sécurité] Quarantaine de ${member.user.tag} impossible :`, err.message);
+      }
+    }
+    if (!mode) {
+      try {
+        await member.ban({ reason: "[Securiter Bot] Bot non autorisé" });
+        mode = "ban";
+      } catch (err) {
+        console.error(`[sécurité] Ban du bot ${member.user.tag} impossible :`, err.message);
+      }
+    }
+
+    // Qui l'a ajouté ? (best-effort)
     let inviter = null;
     try {
-      const logs = await member.guild.fetchAuditLogs({ type: AuditLogEvent.BotAdd, limit: 5 });
+      const logs = await guild.fetchAuditLogs({ type: AuditLogEvent.BotAdd, limit: 5 });
       inviter = logs.entries.find((e) => e.target?.id === member.id)?.executor ?? null;
     } catch (err) {
       console.error("[sécurité] Lecture du journal d'audit impossible :", err.message);
     }
 
-    await sendLog(
-      new EmbedBuilder()
-        .setColor(banned ? 0xe74c3c : 0xf39c12)
-        .setTitle(banned ? "🤖 Bot banni automatiquement" : "⚠️ Bot non autorisé — ban impossible")
-        .addFields(
-          { name: "Bot", value: `${member.user.tag} (\`${member.id}\`)`, inline: true },
-          { name: "Ajouté par", value: inviter ? `${inviter} (\`${inviter.id}\`)` : "Inconnu", inline: true }
-        )
-        .setTimestamp()
-    );
+    const titles = {
+      quarantine: "🤖 Bot mis en quarantaine",
+      ban: "🤖 Bot banni automatiquement",
+    };
+    const embed = new EmbedBuilder()
+      .setColor(mode === "quarantine" ? 0xf1c40f : mode === "ban" ? 0xe74c3c : 0xf39c12)
+      .setTitle(titles[mode] ?? "⚠️ Bot non autorisé — aucune action possible")
+      .addFields(
+        { name: "Bot", value: `${member.user.tag} (\`${member.id}\`)`, inline: true },
+        { name: "Ajouté par", value: inviter ? `${inviter} (\`${inviter.id}\`)` : "Inconnu", inline: true }
+      )
+      .setTimestamp();
+    if (mode === "quarantine") {
+      embed.addFields({
+        name: "État",
+        value:
+          "Permissions du bot mises à zéro + rôle de quarantaine posé. " +
+          "Clique sur **Autoriser** pour tout rétablir, ou **Bannir**.",
+      });
+    }
+    if (mode === "ban" && failure) {
+      embed.addFields({ name: "Quarantaine impossible", value: `${failure} → ban direct.` });
+    }
+
+    // Les boutons portent tout ce qu'il faut pour rétablir le bot (pas d'état en mémoire :
+    // ça survit à un redémarrage). customId ≤ 100 caractères.
+    const components =
+      mode === "quarantine"
+        ? [
+            new ActionRowBuilder().addComponents(
+              new ButtonBuilder()
+                .setCustomId(
+                  `secure_allow:${member.id}:${quarantine.managedRole?.id ?? "0"}:${quarantine.originalPerms}`
+                )
+                .setLabel("Autoriser")
+                .setStyle(ButtonStyle.Success),
+              new ButtonBuilder()
+                .setCustomId(`secure_ban:${member.id}`)
+                .setLabel("Bannir")
+                .setStyle(ButtonStyle.Danger)
+            ),
+          ]
+        : [];
+
+    await sendLog(embed, components);
+  });
+
+  // Boutons Autoriser / Bannir sous l'alerte de quarantaine. Chaque clic est une interaction
+  // à part : la permission est revérifiée ici, elle n'est pas héritée du message.
+  client.on("interactionCreate", async (interaction) => {
+    if (!interaction.isButton() || !interaction.customId.startsWith("secure_")) return;
+    try {
+      if (!interaction.inGuild() || !interaction.memberPermissions?.has(PermissionsBitField.Flags.ManageGuild)) {
+        return interaction.reply({
+          content: "⛔ Il faut la permission « Gérer le serveur » pour décider du sort d'un bot.",
+          flags: MessageFlags.Ephemeral,
+        });
+      }
+
+      const [action, botId, roleId, perms] = interaction.customId.split(":");
+      if (!/^\d{15,22}$/.test(botId || "")) return;
+      const guild = interaction.guild;
+
+      // On ne touche qu'à des comptes bots, jamais à un humain.
+      const botUser = await client.users.fetch(botId).catch(() => null);
+      if (!botUser?.bot) {
+        return interaction.reply({ content: "Ce compte n'est pas un bot.", flags: MessageFlags.Ephemeral });
+      }
+
+      let decision;
+      if (action === "secure_ban") {
+        await guild.members.ban(botId, { reason: `[Securiter Bot] Banni par ${interaction.user.tag}` });
+        decision = `🔨 Banni par ${interaction.user}`;
+      } else if (action === "secure_allow") {
+        const member = await guild.members.fetch(botId).catch(() => null);
+        if (!member) {
+          return interaction.reply({
+            content: "Ce bot n'est plus sur le serveur.",
+            flags: MessageFlags.Ephemeral,
+          });
+        }
+        if (quarantineRoleId && member.roles.cache.has(quarantineRoleId)) {
+          await member.roles.remove(quarantineRoleId, `[Securiter Bot] Autorisé par ${interaction.user.tag}`);
+        }
+        if (roleId && roleId !== "0" && /^\d{1,20}$/.test(perms || "")) {
+          const role = guild.roles.cache.get(roleId);
+          // Rôle « géré » et bien celui de ce bot : on ne rétablit rien d'autre.
+          if (role?.managed && role.editable && member.roles.cache.has(role.id)) {
+            await role.setPermissions(BigInt(perms), `[Securiter Bot] Autorisé par ${interaction.user.tag}`);
+          }
+        }
+        allowedBotIds.add(botId); // jusqu'au prochain redémarrage — voir SECURE_ALLOWED_BOT_IDS
+        decision = `✅ Autorisé par ${interaction.user}`;
+      } else {
+        return;
+      }
+
+      const base = interaction.message.embeds[0];
+      const updated = base ? EmbedBuilder.from(base) : new EmbedBuilder();
+      updated.addFields({ name: "Décision", value: decision });
+      await interaction.update({ embeds: [updated], components: [] });
+    } catch (err) {
+      console.error("[sécurité] Erreur dans interactionCreate :", err);
+      if (!interaction.replied && !interaction.deferred) {
+        interaction
+          .reply({ content: "❌ L'action a échoué (vérifie ma hiérarchie de rôles).", flags: MessageFlags.Ephemeral })
+          .catch(() => {});
+      }
+    }
   });
 
   // ─── 2, 3 & 4. Anti-spam, anti-lookup, IA ────────────────────────────────
