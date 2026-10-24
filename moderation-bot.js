@@ -65,6 +65,98 @@ function findScamReason(content) {
     : null;
 }
 
+// --- Détection de fichiers dangereux (token grabbers, malwares) ---------
+// Seule l'extension FINALE compte : Windows exécute selon elle
+// ("photo.png.exe" est un exécutable, "invoice.exe.png" non). .js/.py/.sh/
+// .ps1 ne sont volontairement pas dans la liste : sur un serveur de
+// développeurs, ce sont des fichiers légitimes courants.
+const DANGEROUS_EXTENSIONS = new Set([
+  "exe", "scr", "bat", "cmd", "pif", "msi", "jar", "vbs", "vbe", "wsf", "wsh",
+  "lnk", "hta", "dll", "cpl", "reg", "msc", "gadget", "appx", "msix",
+]);
+// Extensions de texte/code : on n'y cherche pas de PE caché (le texte "This
+// program cannot be run in DOS mode" peut y apparaître légitimement, ex.
+// une erreur collée).
+const TEXT_EXTENSIONS = new Set([
+  "txt", "md", "log", "json", "js", "ts", "py", "java", "c", "cpp", "h", "cs", "go",
+  "rs", "html", "css", "csv", "xml", "yml", "yaml", "sh", "sql", "ini", "cfg", "toml",
+  "php", "rb", "ps1",
+]);
+// Au-delà, on ne télécharge pas le fichier (RAM limitée : 256 Mo) — seule
+// l'extension est alors vérifiée.
+const MAX_SCAN_BYTES = 8 * 1024 * 1024;
+const DOS_STUB_MARKER = Buffer.from("This program cannot be run in DOS mode");
+
+function lastExtension(name) {
+  const parts = String(name ?? "").toLowerCase().split(".");
+  return parts.length > 1 ? parts[parts.length - 1] : "";
+}
+
+// Exécutable Windows valide : en-tête "MZ" + pointeur vers une signature "PE\0\0".
+function isWindowsExecutable(buf) {
+  if (buf.length < 64 || buf[0] !== 0x4d || buf[1] !== 0x5a) return false;
+  const peOffset = buf.readUInt32LE(0x3c);
+  return peOffset + 4 <= buf.length && buf.toString("latin1", peOffset, peOffset + 4) === "PE\0\0";
+}
+
+function isZip(buf) {
+  return buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04;
+}
+
+// Noms de fichiers listés dans le répertoire central d'une archive ZIP (lisible
+// même si l'archive est protégée par mot de passe).
+function zipEntryNames(buf) {
+  const names = [];
+  const signature = Buffer.from([0x50, 0x4b, 0x01, 0x02]);
+  let i = buf.indexOf(signature);
+  while (i !== -1 && i + 46 <= buf.length && names.length < 5000) {
+    const nameLen = buf.readUInt16LE(i + 28);
+    const extraLen = buf.readUInt16LE(i + 30);
+    const commentLen = buf.readUInt16LE(i + 32);
+    if (i + 46 + nameLen > buf.length) break;
+    names.push(buf.toString("utf8", i + 46, i + 46 + nameLen));
+    i = buf.indexOf(signature, i + 46 + nameLen + extraLen + commentLen);
+  }
+  return names;
+}
+
+async function downloadAttachment(url) {
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(15_000) });
+    if (!res.ok) return null;
+    return Buffer.from(await res.arrayBuffer());
+  } catch {
+    return null;
+  }
+}
+
+// Renvoie un motif si une pièce jointe est dangereuse, sinon null. Le motif
+// ne contient jamais le nom du fichier (il est renvoyé dans le salon : un nom
+// piégé pourrait y glisser une mention).
+async function findDangerousAttachment(message) {
+  for (const attachment of message.attachments.values()) {
+    const ext = lastExtension(attachment.name);
+    if (DANGEROUS_EXTENSIONS.has(ext)) {
+      return "fichier exécutable interdit (possible malware / token grabber)";
+    }
+    if (!attachment.size || attachment.size > MAX_SCAN_BYTES) continue;
+
+    const buf = await downloadAttachment(attachment.url);
+    if (!buf) continue;
+
+    if (isWindowsExecutable(buf)) {
+      return "exécutable déguisé en autre type de fichier (possible malware / token grabber)";
+    }
+    if (!TEXT_EXTENSIONS.has(ext) && buf.includes(DOS_STUB_MARKER)) {
+      return "exécutable caché dans un fichier (possible malware / token grabber)";
+    }
+    if (isZip(buf) && zipEntryNames(buf).some((n) => DANGEROUS_EXTENSIONS.has(lastExtension(n)))) {
+      return "archive contenant un exécutable (possible malware / token grabber)";
+    }
+  }
+  return null;
+}
+
 function startModerationBot() {
   let discordToken;
   try {
@@ -588,9 +680,55 @@ function startModerationBot() {
   // (messageCreate) et les modifications (messageUpdate) : sans ça, il
   // suffisait d'envoyer un message anodin puis de l'éditer pour contourner
   // l'anti-phishing et la modération de ton.
+  // Applique un avertissement (compteur partagé, ban au 3ᵉ) et prévient la
+  // personne : MP, ou dans le salon si ses MP sont fermés.
+  async function strikeAndNotify(message, reason, example) {
+    const outcome = await applyStrike({
+      guildId: message.guild.id,
+      userId: message.author.id,
+      reason,
+      example,
+    });
+    if (!outcome) return;
+
+    if (outcome.banned) {
+      await message.channel
+        .send(
+          `🔨 **${message.author.tag}** a été banni (${outcome.strikes}ᵉ infraction).\n` +
+            `Motif : ${reason}`,
+          { allowedMentions: { parse: [] } }
+        )
+        .catch(() => {});
+    } else if (!outcome.dmSent) {
+      // MP fermés : on prévient dans le salon à la place, pour que la
+      // personne soit quand même informée.
+      const warningText =
+        `⚠️ Avertissement ${outcome.strikes}/${outcome.threshold} sur **${message.guild.name}**.\n` +
+        `Motif : ${reason}\n` +
+        (example ? `Exemple : *${example}*\n` : "") +
+        `Prochaine infraction = bannissement.`;
+      await message.channel
+        .send(`${message.author} (MP fermés, avertissement ici) ${warningText}`)
+        .catch(() => {});
+    }
+  }
+
   async function moderateMessage(message) {
     if (message.author.bot) return;
     if (!message.guild) return;
+
+    // Fichiers dangereux (exécutables, exécutables cachés dans une image ou
+    // une archive) : vérifiés AVANT le test "message vide", car un fichier
+    // envoyé seul n'a pas de texte. Même compteur d'avertissements que la
+    // modération de ton (3ᵉ = ban), personne n'est exempté : un compte staff
+    // compromis est justement le scénario à couvrir.
+    const fileReason = await findDangerousAttachment(message);
+    if (fileReason) {
+      await message.delete().catch(() => {});
+      await strikeAndNotify(message, fileReason);
+      return;
+    }
+
     if (!message.content?.trim()) return;
 
     // Scam/phishing : ne touche pas au compteur d'avertissements classique
@@ -652,33 +790,7 @@ function startModerationBot() {
 
     await message.delete().catch(() => {});
 
-    const outcome = await applyStrike({
-      guildId: message.guild.id,
-      userId: message.author.id,
-      reason: result.reason,
-      example: result.example,
-    });
-    if (!outcome) return;
-
-    if (outcome.banned) {
-      await message.channel
-        .send(
-          `🔨 **${message.author.tag}** a été banni (${outcome.strikes}ᵉ infraction).\n` +
-            `Motif : ${result.reason}`
-        )
-        .catch(() => {});
-    } else if (!outcome.dmSent) {
-      // MP fermés : on prévient dans le salon à la place, pour que la
-      // personne soit quand même informée.
-      const warningText =
-        `⚠️ Avertissement ${outcome.strikes}/${outcome.threshold} sur **${message.guild.name}**.\n` +
-        `Motif : ${result.reason}\n` +
-        (result.example ? `Exemple : *${result.example}*\n` : "") +
-        `Prochaine infraction = bannissement.`;
-      await message.channel
-        .send(`${message.author} (MP fermés, avertissement ici) ${warningText}`)
-        .catch(() => {});
-    }
+    await strikeAndNotify(message, result.reason, result.example);
   }
 
   client.on("messageCreate", (message) => {

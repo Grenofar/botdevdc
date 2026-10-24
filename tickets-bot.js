@@ -11,6 +11,7 @@ const {
   TextInputBuilder,
   TextInputStyle,
   StringSelectMenuBuilder,
+  UserSelectMenuBuilder,
 } = require("discord.js");
 const { requireEnv } = require("./env");
 const { loadJSON, saveJSON } = require("./store");
@@ -36,7 +37,12 @@ const STAFF_PICK_ID = "tickets_staff_pick";
 const STAFF_CLOSE_PREFIX = "tickets_staff_close:";
 const STAFF_COOLDOWN_PREFIX = "tickets_staff_cd:";
 const STAFF_BOTH_PREFIX = "tickets_staff_both:";
+const STAFF_CD_USER_ID = "tickets_staff_cd_user";
 const STAFF_PANEL_TITLE = "🛠️ Gestion des tickets";
+const STAFF_PANEL_MAX_LINES = 15;
+// Incrémenter ce numéro vide une fois le salon staff au prochain démarrage,
+// puis reposte le panneau (liste des tickets + sélecteur de membre).
+const STAFF_WIPE_VERSION = 1;
 
 const PANEL_TITLE = "🎫 Support";
 const USER_ROLE_NAME = "Ticket user";
@@ -68,19 +74,40 @@ function buildPanelMessage() {
   return { embeds: [embed], components: [row] };
 }
 
-function buildStaffPanelMessage() {
+function buildStaffPanelMessage(openTickets = []) {
+  let list;
+  if (openTickets.length === 0) {
+    list = "_Aucun ticket ouvert._";
+  } else {
+    const shown = openTickets.slice(0, STAFF_PANEL_MAX_LINES);
+    list = shown
+      .map((t) => {
+        const sev = t.severity ? ` — gravité ${t.severity}/5` : t.viaAi ? "" : " — sans IA";
+        return `• <#${t.channelId}> — <@${t.userId}>${sev} — <t:${Math.floor(t.createdAt / 1000)}:R>`;
+      })
+      .join("\n");
+    if (openTickets.length > shown.length) list += `\n… et ${openTickets.length - shown.length} autre(s).`;
+  }
+
   const embed = new EmbedBuilder()
     .setTitle(STAFF_PANEL_TITLE)
     .setDescription(
-      "Clique sur le bouton pour voir les tickets ouverts, en choisir un, puis :\n" +
-        "✅ **Fermer le ticket** (supprime le salon, retire le rôle Ticket user)\n" +
-        "⏱️ **Lever le délai** : la personne peut rouvrir un ticket tout de suite\n" +
-        "✅⏱️ **Les deux** à la fois"
+      `**Tickets ouverts (${openTickets.length})**\n${list}\n\n` +
+        "🛠️ **Gérer les tickets ouverts** : choisir un ticket, puis le fermer et/ou lever le délai de la personne.\n" +
+        "⏱️ **Lever le délai d'un membre** : choisis n'importe quel membre du serveur dans le menu ci-dessous " +
+        "(même s'il n'a jamais pris de ticket) pour qu'il puisse rouvrir un ticket tout de suite."
     );
-  const row = new ActionRowBuilder().addComponents(
+  const buttonRow = new ActionRowBuilder().addComponents(
     new ButtonBuilder().setCustomId(STAFF_MANAGE_ID).setLabel("Gérer les tickets ouverts").setEmoji("🛠️").setStyle(ButtonStyle.Primary)
   );
-  return { embeds: [embed], components: [row] };
+  const userRow = new ActionRowBuilder().addComponents(
+    new UserSelectMenuBuilder()
+      .setCustomId(STAFF_CD_USER_ID)
+      .setPlaceholder("Lever le délai d'un membre du serveur…")
+      .setMinValues(1)
+      .setMaxValues(1)
+  );
+  return { embeds: [embed], components: [buttonRow, userRow] };
 }
 
 function buildModeChoiceRow() {
@@ -242,26 +269,59 @@ function startTicketsBot(modBot) {
     return category;
   }
 
-  // Poste (ou retrouve) le panneau de gestion dans le salon staff, comme le
-  // panneau de tickets : l'ID du message est mémorisé.
-  async function ensureStaffPanelPosted() {
-    if (!staffChannelId) return;
-    const staffChannel =
+  async function resolveStaffChannel() {
+    if (!staffChannelId) return null;
+    return (
       client.channels.cache.get(staffChannelId) ??
       (await client.channels.fetch(staffChannelId).catch((err) => {
         console.error(`[tickets] Salon TICKETS_STAFF_CHANNEL_ID (${staffChannelId}) inaccessible : ${err.message}`);
         return null;
-      }));
+      }))
+    );
+  }
+
+  // Vide entièrement le salon staff : suppression groupée pour les messages
+  // de moins de 14 jours (limite Discord), un par un pour les plus anciens.
+  async function wipeStaffChannel(channel) {
+    let deleted = 0;
+    for (let round = 0; round < 500; round++) {
+      const batch = await channel.messages.fetch({ limit: 100 }).catch((err) => {
+        console.error("[tickets] Lecture du salon staff impossible :", err.message);
+        return null;
+      });
+      if (!batch || batch.size === 0) break;
+
+      let roundDeleted = 0;
+      const bulk = await channel.bulkDelete(batch, true).catch(() => null);
+      roundDeleted += bulk?.size ?? 0;
+      for (const msg of batch.values()) {
+        if (bulk?.has(msg.id)) continue;
+        await msg
+          .delete()
+          .then(() => roundDeleted++)
+          .catch((err) => console.error(`[tickets] Suppression du message ${msg.id} impossible :`, err.message));
+      }
+      deleted += roundDeleted;
+      if (roundDeleted === 0) break; // plus rien de supprimable, on évite de boucler
+    }
+    console.log(`[tickets] Salon staff vidé : ${deleted} message(s) supprimé(s).`);
+  }
+
+  // Poste (ou retrouve) le panneau de gestion dans le salon staff, comme le
+  // panneau de tickets : l'ID du message est mémorisé. Le contenu (liste des
+  // tickets ouverts) est réécrit à chaque appel.
+  async function ensureStaffPanelPosted() {
+    const staffChannel = await resolveStaffChannel();
     if (!staffChannel) return;
 
     if (ticketsState.staffPanelMessageId) {
       const existing = await staffChannel.messages.fetch(ticketsState.staffPanelMessageId).catch(() => null);
       if (existing) {
-        await existing.edit(buildStaffPanelMessage()).catch(() => {});
+        await existing.edit(buildStaffPanelMessage(openTickets)).catch(() => {});
         return;
       }
     }
-    const sent = await staffChannel.send(buildStaffPanelMessage()).catch((err) => {
+    const sent = await staffChannel.send(buildStaffPanelMessage(openTickets)).catch((err) => {
       console.error("[tickets] Impossible de poster le panneau staff :", err);
       return null;
     });
@@ -271,14 +331,13 @@ function startTicketsBot(modBot) {
     }
   }
 
+  // Met à jour la liste des tickets du panneau quand un ticket s'ouvre ou se ferme.
+  function refreshStaffPanel() {
+    ensureStaffPanelPosted().catch((err) => console.error("[tickets] Échec mise à jour du panneau staff :", err));
+  }
+
   async function notifyStaff(channel, ticket) {
-    if (!staffChannelId) return;
-    const staffChannel =
-      client.channels.cache.get(staffChannelId) ??
-      (await client.channels.fetch(staffChannelId).catch((err) => {
-        console.error(`[tickets] Salon TICKETS_STAFF_CHANNEL_ID (${staffChannelId}) inaccessible : ${err.message}`);
-        return null;
-      }));
+    const staffChannel = await resolveStaffChannel();
     if (!staffChannel) return;
 
     const embed = new EmbedBuilder()
@@ -332,6 +391,7 @@ function startTicketsBot(modBot) {
     const ticket = { channelId: channel.id, userId, username, summary, severity: viaAi ? severity : null, viaAi, createdAt: Date.now() };
     openTickets.push(ticket);
     persistOpenTickets();
+    refreshStaffPanel();
 
     const embed = new EmbedBuilder()
       .setTitle("🎫 Ticket ouvert")
@@ -356,6 +416,7 @@ function startTicketsBot(modBot) {
   // ouvert), supprime le salon et oublie le ticket.
   async function closeTicket(guild, ticket, channel) {
     removeOpenTicket(ticket.channelId);
+    refreshStaffPanel();
 
     if (!openTickets.some((t) => t.userId === ticket.userId)) {
       const role = await ensureUserRole(guild);
@@ -407,6 +468,7 @@ function startTicketsBot(modBot) {
     cooldownByUser.clear();
     persistCooldown();
     intakeByThread.clear();
+    refreshStaffPanel();
 
     let channelsDeleted = 0;
     let threadsDeleted = 0;
@@ -466,6 +528,21 @@ function startTicketsBot(modBot) {
       console.error(`[tickets] Salon TICKETS_PANEL_CHANNEL_ID (${panelChannelId}) introuvable.`);
     }
 
+    // Vidage unique du salon staff (une fois par STAFF_WIPE_VERSION), puis
+    // nouveau panneau : liste des tickets + sélecteur de membre.
+    if (staffChannelId && (ticketsState.staffWipeVersion ?? 0) < STAFF_WIPE_VERSION) {
+      const staffChannel = await resolveStaffChannel();
+      if (staffChannel?.isTextBased() && typeof staffChannel.bulkDelete === "function") {
+        try {
+          await wipeStaffChannel(staffChannel);
+          ticketsState.staffPanelMessageId = null;
+          ticketsState.staffWipeVersion = STAFF_WIPE_VERSION;
+          persistTicketsState();
+        } catch (err) {
+          console.error("[tickets] Erreur pendant le vidage du salon staff :", err);
+        }
+      }
+    }
     await ensureStaffPanelPosted();
 
     const guild = client.guilds.cache.first();
@@ -608,6 +685,28 @@ function startTicketsBot(modBot) {
             ? `✅ Ton salon de ticket est ouvert : ${channel}\nRappel : un ticket sans IA n'est pas prioritaire.`
             : "❌ Impossible de créer ton salon, réessaie plus tard."
         );
+        return;
+      }
+
+      // --- Panneau staff : lever le délai de n'importe quel membre du serveur ---
+      if (interaction.isUserSelectMenu() && interaction.customId === STAFF_CD_USER_ID) {
+        if (!isStaff(interaction)) {
+          await interaction.reply({ content: "Réservé au staff.", ephemeral: true });
+          return;
+        }
+        const userId = interaction.values[0];
+        const hadCooldown = cooldownByUser.delete(userId);
+        if (hadCooldown) persistCooldown();
+
+        // On réécrit le panneau pour remettre le menu à zéro (sinon le membre
+        // choisi reste affiché et on ne peut pas le re-sélectionner).
+        await interaction.update(buildStaffPanelMessage(openTickets));
+        await interaction.followUp({
+          content: hadCooldown
+            ? `⏱️ Délai levé pour <@${userId}> : un nouveau ticket est possible tout de suite.`
+            : `ℹ️ <@${userId}> n'avait aucun délai en cours — il peut déjà prendre un ticket.`,
+          ephemeral: true,
+        });
         return;
       }
 

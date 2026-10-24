@@ -289,6 +289,13 @@ push — il faut recliquer sur Sync à chaque mise à jour.
 ## Utilisation
 
 **Modération** : automatique sur tout le serveur, rien à faire. Les
+**fichiers dangereux** (`.exe`, `.scr`, `.bat`, `.msi`, `.jar`, `.lnk`...,
+exécutables déguisés en image/autre fichier, exécutables cachés à la fin
+d'une image, archives ZIP contenant un exécutable) sont supprimés et
+comptent comme un avertissement (3ᵉ = ban), y compris pour le staff.
+Limites : fichiers > 8 Mo vérifiés par leur extension seulement, archives
+`.rar`/`.7z` non inspectées, `.js`/`.py`/`.sh`/`.ps1` autorisés (serveur de
+devs). Les
 **messages modifiés** sont re-vérifiés (anti-phishing + ton) comme les
 nouveaux — limite : seuls les messages reçus depuis le dernier démarrage du
 bot sont suivis (cache discord.js). ⚠️ La
