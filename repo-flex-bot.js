@@ -12,6 +12,7 @@ const {
 } = require("discord.js");
 const { requireEnv } = require("./env");
 const { loadJSON, saveJSON } = require("./store");
+const levels = require("./levels-bot");
 
 const STATE_FILE = "repoflex-state.json";
 const ENTRIES_FILE = "repoflex-entries.json";
@@ -85,6 +86,10 @@ function buildTopMessage(entries) {
   return { embeds: [embed] };
 }
 
+function sortEntries(entries) {
+  return [...entries].sort((a, b) => b.score - a.score || b.stars - a.stars || a.updatedAt - b.updatedAt);
+}
+
 function rankOf(entries, repoKey) {
   const sorted = [...entries].sort((a, b) => b.score - a.score || b.stars - a.stars || a.updatedAt - b.updatedAt);
   return sorted.findIndex((e) => e.key === repoKey) + 1;
@@ -100,14 +105,23 @@ function startRepoFlexBot(modBot) {
 
   let submitChannelId, topChannelId, geminiApiKey;
   try {
-    // Accepte aussi les noms sans "_ID" (REPO_FLEX_CHANNEL / REPO_FLEX_TOP_CHANNEL).
-    submitChannelId = process.env.REPO_FLEX_CHANNEL_ID || process.env.REPO_FLEX_CHANNEL || requireEnv("REPO_FLEX_CHANNEL_ID");
-    // Salon du Top 10 : si aucune variable n'est trouvée, le classement est
-    // affiché dans le salon du panneau plutôt que de désactiver tout le module.
-    topChannelId =
-      process.env.REPO_FLEX_TOP_CHANNEL_ID || process.env.REPO_FLEX_TOP_CHANNEL || process.env.REPO_FLEX_TICKET || submitChannelId;
+    // REPO_FLEX_TICKET = salon où on dépose son repo (panneau "Flex mon repo").
+    // REPO_FLEX_CHANNEL = salon du classement Top 10 (+ annonces des flex).
+    // REPO_FLEX_TOP_CHANNEL(_ID), si défini, prime pour le classement.
+    // Accepte aussi les noms avec "_ID".
+    const ticketId = process.env.REPO_FLEX_TICKET_ID || process.env.REPO_FLEX_TICKET || null;
+    const channelId = process.env.REPO_FLEX_CHANNEL_ID || process.env.REPO_FLEX_CHANNEL || null;
+    const explicitTopId = process.env.REPO_FLEX_TOP_CHANNEL_ID || process.env.REPO_FLEX_TOP_CHANNEL || null;
+    if (ticketId) {
+      submitChannelId = ticketId;
+      topChannelId = explicitTopId || channelId || ticketId;
+    } else {
+      // Ancienne config (sans REPO_FLEX_TICKET) : tout dans REPO_FLEX_CHANNEL.
+      submitChannelId = channelId || requireEnv("REPO_FLEX_TICKET");
+      topChannelId = explicitTopId || submitChannelId;
+    }
     if (topChannelId === submitChannelId) {
-      console.warn("[repo-flex] Pas de salon dédié au Top 10 (REPO_FLEX_TOP_CHANNEL_ID) — classement affiché dans le salon du panneau.");
+      console.warn("[repo-flex] Panneau et classement dans le même salon (REPO_FLEX_TICKET et REPO_FLEX_CHANNEL identiques ou un seul défini).");
     }
     geminiApiKey = requireEnv("GEMINI_API_KEY");
   } catch (err) {
@@ -284,7 +298,7 @@ function startRepoFlexBot(modBot) {
 
   // Met à jour (édite) le message du Top 10 — le poste s'il n'existe pas.
   async function refreshTop() {
-    const channel = await resolveChannel(topChannelId, "REPO_FLEX_TOP_CHANNEL_ID");
+    const channel = await resolveChannel(topChannelId, "REPO_FLEX_CHANNEL");
     if (!channel?.isTextBased()) return null;
     const payload = buildTopMessage(entries);
     if (state.topMessageId) {
@@ -307,7 +321,7 @@ function startRepoFlexBot(modBot) {
 
   client.once("clientReady", async () => {
     console.log(`[repo-flex] Connecté en tant que ${client.user.tag}`);
-    const submitChannel = await resolveChannel(submitChannelId, "REPO_FLEX_CHANNEL_ID");
+    const submitChannel = await resolveChannel(submitChannelId, "REPO_FLEX_TICKET");
     if (submitChannel) await ensurePanelPosted(submitChannel);
     await refreshTop();
   });
@@ -487,9 +501,26 @@ function startRepoFlexBot(modBot) {
             language: repo.language ?? null,
             updatedAt: Date.now(),
           };
+          const wasNew = !entries.some((e) => e.key === key);
+          const top3Before = new Set(sortEntries(entries).slice(0, 3).map((e) => e.key));
           entries = entries.filter((e) => e.key !== key);
           entries.push(entry);
           persistEntries();
+
+          // XP du système de niveaux : repo nouveau (pas un re-flex du même) + bonus quand un repo ENTRE dans le top 3.
+          let xpGain = 0;
+          try {
+            if (wasNew) xpGain += await levels.awardRepoPost(userId);
+            const top3After = sortEntries(entries).slice(0, 3);
+            for (let i = 0; i < top3After.length; i++) {
+              if (top3Before.has(top3After[i].key)) continue;
+              const gain = await levels.awardRankBonus(top3After[i].userId, i + 1);
+              if (top3After[i].userId === userId) xpGain += gain;
+            }
+          } catch (err) {
+            console.error("[repo-flex] XP niveaux :", err);
+          }
+          const xpText = xpGain > 0 ? `\n✨ +${xpGain} XP` : "";
 
           const rank = rankOf(entries, key);
           const topChannel = await refreshTop();
@@ -512,7 +543,7 @@ function startRepoFlexBot(modBot) {
 
           await interaction.editReply(
             `✅ **${repo.full_name}** analysé : **${score}/100** (⭐ ${stars} → ${starsScore(stars)}/100 · note IA ${ai.aiScore}/100).\n` +
-              `${ai.comment}\n${rankText}\n\nTu peux maintenant retirer le code de la description du repo.`
+              `${ai.comment}\n${rankText}${xpText}\n\nTu peux maintenant retirer le code de la description du repo.`
           );
         } finally {
           analyzing.delete(userId);

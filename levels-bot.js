@@ -8,7 +8,7 @@
 //   - vocal         : VOICE_XP_PER_MIN / minute, seulement si >= 2 humains dans le salon,
 //                     pas en AFK, pas sourd
 //   - repo posté    : awardRepoPost(userId)      -> à appeler depuis repo-store-bot / repo-flex-bot
-//   - classement    : awardRepoRanking([...])    -> à appeler quand le classement des repos est calculé
+//   - top 3 repos   : awardRankBonus(userId, position) -> quand un repo entre dans le top 3
 // Le rôle DEV_ROLE multiplie TOUT l'XP gagné par DEV_MULTIPLIER (x2).
 // Un rôle "Niveau N" est créé à la demande et remplace le précédent à chaque montée.
 
@@ -233,23 +233,17 @@ async function awardRepoPost(userId) {
 }
 
 /**
- * À appeler quand le classement des meilleurs repos est établi.
- * @param {string[]} userIdsBestFirst auteurs des repos, du meilleur au moins bon
+ * À appeler quand un repo ENTRE dans le top 3 du classement (position 1, 2 ou 3).
+ * Renvoie l'XP réellement gagné (bonus dev inclus).
  */
-async function awardRepoRanking(userIdsBestFirst) {
-  const seen = new Set();
-  let rank = 0;
-  for (const userId of userIdsBestFirst) {
-    if (rank >= RANKING_BONUS_XP.length) break;
-    if (seen.has(userId)) continue; // une personne = un seul bonus, même avec plusieurs repos
-    seen.add(userId);
-    const member = await memberById(userId);
-    if (!member) continue;
-    const bonus = RANKING_BONUS_XP[rank++];
-    await addXp(member, bonus, (u, gain) => {
-      u.rankXp += gain;
-    });
-  }
+async function awardRankBonus(userId, position) {
+  const base = RANKING_BONUS_XP[position - 1];
+  if (!base) return 0;
+  const member = await memberById(userId);
+  if (!member) return 0;
+  return addXp(member, base, (u, gain) => {
+    u.rankXp += gain;
+  });
 }
 
 // --- XP vocal ---------------------------------------------------------------------
@@ -488,4 +482,4 @@ function startLevelsBot(modBot) {
   });
 }
 
-module.exports = { startLevelsBot, awardRepoPost, awardRepoRanking };
+module.exports = { startLevelsBot, awardRepoPost, awardRankBonus };
