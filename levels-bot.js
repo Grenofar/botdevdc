@@ -135,17 +135,14 @@ async function syncLevelRole(member, level) {
 // Au démarrage : remet le bon rôle à chaque personne qui a déjà de l'XP
 // (rôle supprimé à la main, bot resté éteint, etc.). Ne touche à rien si tout est déjà bon.
 async function resyncAllRoles(guild) {
-  try {
-    await guild.members.fetch();
-  } catch (err) {
-    console.error("[niveaux] Impossible de charger les membres pour resynchroniser les rôles :", err);
-    return;
-  }
+  // Pas de guild.members.fetch() global ici : c'est une requête gateway (opcode 8) limitée
+  // à quelques-unes par intervalle, et l'anti-raid en fait déjà une au démarrage pour ses stats.
+  // On passe par des fetch individuels (REST) seulement pour les gens qui ont de l'XP.
   for (const [userId, u] of Object.entries(state.users)) {
     const level = Math.min(levelFromXp(u.xp).level, MAX_ROLE_LEVEL);
     if (level < 1) continue;
-    const member = guild.members.cache.get(userId);
-    if (!member) continue;
+    const member = guild.members.cache.get(userId) || (await guild.members.fetch(userId).catch(() => null));
+    if (!member) continue; // a quitté le serveur
     const expected = state.roles[level];
     if (expected && member.roles.cache.has(expected)) continue;
     try {
