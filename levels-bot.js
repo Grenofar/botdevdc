@@ -138,19 +138,36 @@ async function resyncAllRoles(guild) {
   // Pas de guild.members.fetch() global ici : c'est une requête gateway (opcode 8) limitée
   // à quelques-unes par intervalle, et l'anti-raid en fait déjà une au démarrage pour ses stats.
   // On passe par des fetch individuels (REST) seulement pour les gens qui ont de l'XP.
+  const stats = { total: 0, level0: 0, absents: 0, ok: 0, corriges: 0, erreurs: 0 };
   for (const [userId, u] of Object.entries(state.users)) {
+    stats.total++;
     const level = Math.min(levelFromXp(u.xp).level, MAX_ROLE_LEVEL);
-    if (level < 1) continue;
+    if (level < 1) {
+      stats.level0++;
+      continue;
+    }
     const member = guild.members.cache.get(userId) || (await guild.members.fetch(userId).catch(() => null));
-    if (!member) continue; // a quitté le serveur
+    if (!member) {
+      stats.absents++; // a quitté le serveur
+      continue;
+    }
     const expected = state.roles[level];
-    if (expected && member.roles.cache.has(expected)) continue;
+    if (expected && member.roles.cache.has(expected)) {
+      stats.ok++;
+      continue;
+    }
     try {
       await syncLevelRole(member, level);
+      stats.corriges++;
     } catch (err) {
-      console.error(`[niveaux] Resynchronisation du rôle impossible pour ${userId} :`, err);
+      stats.erreurs++;
+      console.error(`[niveaux] Resynchronisation du rôle impossible pour ${userId} (niveau ${level}) :`, err);
     }
   }
+  console.log(
+    `[niveaux] Resync : ${stats.total} membres suivis — ${stats.level0} encore niveau 0 (pas de rôle avant le niveau 1), ` +
+      `${stats.ok} déjà bons, ${stats.corriges} corrigés, ${stats.absents} partis, ${stats.erreurs} erreurs.`
+  );
 }
 
 // --- Attribution d'XP ----------------------------------------------------------
@@ -165,6 +182,7 @@ async function addXp(member, baseXp, onCounted) {
 
   const after = levelFromXp(u.xp).level;
   if (after > before) {
+    console.log(`[niveaux] ${member.user.tag} : niveau ${before} -> ${after} (${u.xp} XP)`);
     saveState();
     try {
       await syncLevelRole(member, after);
