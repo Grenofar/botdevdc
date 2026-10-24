@@ -109,7 +109,7 @@ async function ensureLevelRole(guild, level) {
   const p = guild.roles
     .create({
       name: `Niveau ${level}`,
-      color: TIER_COLORS[Math.max(0, Math.min(Math.floor((level - 1) / 5), TIER_COLORS.length - 1))],
+      colors: { primaryColor: TIER_COLORS[Math.max(0, Math.min(Math.floor((level - 1) / 5), TIER_COLORS.length - 1))] },
       reason: "Système de niveaux",
     })
     .then((role) => {
