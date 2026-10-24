@@ -12,7 +12,7 @@ const {
   GuildScheduledEventPrivacyLevel,
   GuildScheduledEventEntityType,
 } = require("discord.js");
-const { requireEnv } = require("./env");
+const { requireAny } = require("./env-alias");
 const { loadJSON, saveJSON } = require("./store");
 
 const STATE_FILE = "events-state.json";
@@ -103,8 +103,9 @@ function startEventsBot(modBot) {
 
   let staffChannelId, announceChannelId;
   try {
-    staffChannelId = requireEnv("EVENT_STAFF_CHANNEL_ID");
-    announceChannelId = requireEnv("EVENT_CHANNEL_ID");
+    // Accepte aussi les variantes avec tirets (EVENT-CHANNEL-ID) et sans "_ID".
+    staffChannelId = requireAny("EVENT_STAFF_CHANNEL_ID", "EVENT_STAFF_CHANNEL");
+    announceChannelId = requireAny("EVENT_CHANNEL_ID", "EVENT_CHANNEL");
   } catch (err) {
     console.error(`[events] ${err.message} — bot d'événements désactivé.`);
     return;
