@@ -358,6 +358,8 @@ async function ensureInfoMessage(guild, channelId) {
   if (!channel?.isTextBased()) return;
 
   const payload = {
+    content: "@everyone",
+    allowedMentions: { parse: ["everyone"] },
     embeds: [buildInfoEmbed(guild)],
     components: [
       new ActionRowBuilder().addComponents(
