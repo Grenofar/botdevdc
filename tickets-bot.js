@@ -38,6 +38,10 @@ const STAFF_CLOSE_PREFIX = "tickets_staff_close:";
 const STAFF_COOLDOWN_PREFIX = "tickets_staff_cd:";
 const STAFF_BOTH_PREFIX = "tickets_staff_both:";
 const STAFF_CD_USER_ID = "tickets_staff_cd_user";
+const STAFF_CD_SEARCH_ID = "tickets_staff_cd_search";
+const STAFF_CD_MODAL_ID = "tickets_staff_cd_modal";
+const STAFF_CD_INPUT_ID = "tickets_staff_cd_input";
+const STAFF_CD_PICK_ID = "tickets_staff_cd_pick";
 const STAFF_PANEL_TITLE = "🛠️ Gestion des tickets";
 const STAFF_PANEL_MAX_LINES = 15;
 // Incrémenter ce numéro vide une fois le salon staff au prochain démarrage,
@@ -94,11 +98,12 @@ function buildStaffPanelMessage(openTickets = []) {
     .setDescription(
       `**Tickets ouverts (${openTickets.length})**\n${list}\n\n` +
         "🛠️ **Gérer les tickets ouverts** : choisir un ticket, puis le fermer et/ou lever le délai de la personne.\n" +
-        "⏱️ **Lever le délai d'un membre** : choisis n'importe quel membre du serveur dans le menu ci-dessous " +
-        "(même s'il n'a jamais pris de ticket) pour qu'il puisse rouvrir un ticket tout de suite."
+        "⏱️ **Lever le délai d'un membre** : n'importe quel membre du serveur, même s'il n'a jamais pris de ticket. " +
+        "Tape son pseudo dans le menu ci-dessous, ou utilise **Chercher un membre** (pseudo ou ID)."
     );
   const buttonRow = new ActionRowBuilder().addComponents(
-    new ButtonBuilder().setCustomId(STAFF_MANAGE_ID).setLabel("Gérer les tickets ouverts").setEmoji("🛠️").setStyle(ButtonStyle.Primary)
+    new ButtonBuilder().setCustomId(STAFF_MANAGE_ID).setLabel("Gérer les tickets ouverts").setEmoji("🛠️").setStyle(ButtonStyle.Primary),
+    new ButtonBuilder().setCustomId(STAFF_CD_SEARCH_ID).setLabel("Chercher un membre").setEmoji("🔎").setStyle(ButtonStyle.Secondary)
   );
   const userRow = new ActionRowBuilder().addComponents(
     new UserSelectMenuBuilder()
@@ -190,6 +195,15 @@ function startTicketsBot(modBot) {
 
   function isStaff(interaction) {
     return Boolean(interaction.member?.roles.cache.has(staffRoleId));
+  }
+
+  // Lève le délai d'une personne ; renvoie le message à afficher au staff.
+  function liftCooldown(userId) {
+    const had = cooldownByUser.delete(userId);
+    if (had) persistCooldown();
+    return had
+      ? `⏱️ Délai levé pour <@${userId}> : un nouveau ticket est possible tout de suite.`
+      : `ℹ️ <@${userId}> n'avait aucun délai en cours — il peut déjà prendre un ticket.`;
   }
 
   const client = modBot.client;
@@ -695,18 +709,90 @@ function startTicketsBot(modBot) {
           return;
         }
         const userId = interaction.values[0];
-        const hadCooldown = cooldownByUser.delete(userId);
-        if (hadCooldown) persistCooldown();
+        const text = liftCooldown(userId);
 
         // On réécrit le panneau pour remettre le menu à zéro (sinon le membre
         // choisi reste affiché et on ne peut pas le re-sélectionner).
         await interaction.update(buildStaffPanelMessage(openTickets));
-        await interaction.followUp({
-          content: hadCooldown
-            ? `⏱️ Délai levé pour <@${userId}> : un nouveau ticket est possible tout de suite.`
-            : `ℹ️ <@${userId}> n'avait aucun délai en cours — il peut déjà prendre un ticket.`,
-          ephemeral: true,
+        await interaction.followUp({ content: text, ephemeral: true });
+        return;
+      }
+
+      // --- Panneau staff : recherche d'un membre par pseudo ou ID ---
+      if (interaction.isButton() && interaction.customId === STAFF_CD_SEARCH_ID) {
+        if (!isStaff(interaction)) {
+          await interaction.reply({ content: "Réservé au staff.", ephemeral: true });
+          return;
+        }
+        const modal = new ModalBuilder()
+          .setCustomId(STAFF_CD_MODAL_ID)
+          .setTitle("Lever le délai d'un membre")
+          .addComponents(
+            new ActionRowBuilder().addComponents(
+              new TextInputBuilder()
+                .setCustomId(STAFF_CD_INPUT_ID)
+                .setLabel("Pseudo, mention ou ID du membre")
+                .setStyle(TextInputStyle.Short)
+                .setMaxLength(100)
+                .setRequired(true)
+            )
+          );
+        await interaction.showModal(modal);
+        return;
+      }
+
+      if (interaction.isModalSubmit() && interaction.customId === STAFF_CD_MODAL_ID) {
+        if (!isStaff(interaction)) {
+          await interaction.reply({ content: "Réservé au staff.", ephemeral: true });
+          return;
+        }
+        const query = interaction.fields.getTextInputValue(STAFF_CD_INPUT_ID).trim();
+        const idMatch = query.match(/^<@!?(\d{15,25})>$/) ?? query.match(/^(\d{15,25})$/);
+        if (idMatch) {
+          // Par ID : marche même si la personne a quitté le serveur.
+          await interaction.reply({ content: liftCooldown(idMatch[1]), ephemeral: true });
+          return;
+        }
+
+        await interaction.deferReply({ ephemeral: true });
+        const results = await interaction.guild.members
+          .search({ query: query.replace(/^@/, ""), limit: 25 })
+          .catch((err) => {
+            console.error("[tickets] Recherche de membre impossible :", err.message);
+            return null;
+          });
+        const found = results ? [...results.values()].filter((m) => !m.user.bot) : [];
+        if (found.length === 0) {
+          await interaction.editReply("Aucun membre trouvé pour cette recherche. Essaie un autre pseudo ou l'ID.");
+          return;
+        }
+        if (found.length === 1) {
+          await interaction.editReply(liftCooldown(found[0].id));
+          return;
+        }
+        const select = new StringSelectMenuBuilder()
+          .setCustomId(STAFF_CD_PICK_ID)
+          .setPlaceholder("Plusieurs membres trouvés — choisis")
+          .addOptions(
+            found.slice(0, 25).map((m) => ({
+              label: (m.displayName ?? m.user.username).slice(0, 100),
+              description: `@${m.user.username}`.slice(0, 100),
+              value: m.id,
+            }))
+          );
+        await interaction.editReply({
+          content: `${found.length} membres correspondent :`,
+          components: [new ActionRowBuilder().addComponents(select)],
         });
+        return;
+      }
+
+      if (interaction.isStringSelectMenu() && interaction.customId === STAFF_CD_PICK_ID) {
+        if (!isStaff(interaction)) {
+          await interaction.reply({ content: "Réservé au staff.", ephemeral: true });
+          return;
+        }
+        await interaction.update({ content: liftCooldown(interaction.values[0]), components: [] });
         return;
       }
 
