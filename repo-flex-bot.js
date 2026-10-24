@@ -102,7 +102,13 @@ function startRepoFlexBot(modBot) {
   try {
     // Accepte aussi les noms sans "_ID" (REPO_FLEX_CHANNEL / REPO_FLEX_TOP_CHANNEL).
     submitChannelId = process.env.REPO_FLEX_CHANNEL_ID || process.env.REPO_FLEX_CHANNEL || requireEnv("REPO_FLEX_CHANNEL_ID");
-    topChannelId = process.env.REPO_FLEX_TOP_CHANNEL_ID || process.env.REPO_FLEX_TOP_CHANNEL || requireEnv("REPO_FLEX_TOP_CHANNEL_ID");
+    // Salon du Top 10 : si aucune variable n'est trouvée, le classement est
+    // affiché dans le salon du panneau plutôt que de désactiver tout le module.
+    topChannelId =
+      process.env.REPO_FLEX_TOP_CHANNEL_ID || process.env.REPO_FLEX_TOP_CHANNEL || process.env.REPO_FLEX_TICKET || submitChannelId;
+    if (topChannelId === submitChannelId) {
+      console.warn("[repo-flex] Pas de salon dédié au Top 10 (REPO_FLEX_TOP_CHANNEL_ID) — classement affiché dans le salon du panneau.");
+    }
     geminiApiKey = requireEnv("GEMINI_API_KEY");
   } catch (err) {
     console.error(`[repo-flex] ${err.message} — flex GitHub désactivé.`);
