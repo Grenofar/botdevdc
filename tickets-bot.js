@@ -7,41 +7,46 @@ const {
   ButtonBuilder,
   ButtonStyle,
   EmbedBuilder,
-  StringSelectMenuBuilder,
+  ModalBuilder,
+  TextInputBuilder,
+  TextInputStyle,
 } = require("discord.js");
 const { requireEnv } = require("./env");
 const { loadJSON, saveJSON } = require("./store");
 const { GeminiClient } = require("./gemini");
 
 const STATE_FILE = "tickets-state.json";
-const QUEUE_FILE = "tickets-queue.json";
+const OPEN_FILE = "tickets-open.json";
 const COOLDOWN_FILE = "tickets-cooldown.json";
 
 const OPEN_BUTTON_ID = "tickets_open";
-const CLOSE_MEETING_ID = "tickets_close_meeting";
-const RDV_PICK_ID = "tickets_rdv_pick";
-const RDV_DAY_PREFIX = "tickets_rdv_day";
-const RDV_HOUR_PREFIX = "tickets_rdv_hour";
+const MODE_AI_ID = "tickets_mode_ai";
+const MODE_NOAI_ID = "tickets_mode_noai";
+const NOAI_MODAL_ID = "tickets_noai_modal";
+const NOAI_INPUT_ID = "tickets_noai_input";
+const CLOSE_TICKET_ID = "tickets_close";
 
 const PANEL_TITLE = "🎫 Support";
-const QUEUE_TITLE = "📋 File d'attente — tickets";
+const USER_ROLE_NAME = "Ticket user";
+const CATEGORY_NAME = "🎫 Tickets";
 const DISCORD_MESSAGE_LIMIT = 2000;
 const MAX_INTAKE_HISTORY = 30;
 const TICKET_COOLDOWN_MS = 3 * 24 * 60 * 60 * 1000; // 3 jours, pour ne pas saturer le forfait Gemini
-const APPOINTMENT_CHECK_INTERVAL_MS = 60 * 1000;
-const APPOINTMENT_JOIN_TIMEOUT_MS = 10 * 60 * 1000;
-const RDV_DAYS_AHEAD = 6; // propose aujourd'hui + 6 jours
-const RDV_HOUR_START = 9;
-const RDV_HOUR_END = 23;
+
+const NOT_PRIORITY_NOTICE =
+  "⚠️ **Ce ticket n'est pas prioritaire.** Le staff le traitera quand il sera disponible, " +
+  "sans ordre garanti — inutile de relancer ou de ping, ça ne le fera pas passer devant.";
 
 function buildPanelMessage() {
   const embed = new EmbedBuilder()
     .setTitle(PANEL_TITLE)
     .setDescription(
-      "Clique ci-dessous pour prendre un ticket. Un fil privé s'ouvre, et une IA te pose " +
-        "quelques questions pour comprendre ta situation avant de juger si un admin doit " +
-        "intervenir.\n\n⚠️ **Ce ticket est analysé par une IA.**\n⏳ Limite : 1 ticket tous les " +
-        "3 jours par personne."
+      "Clique ci-dessous pour prendre un ticket. Un fil privé s'ouvre : tu peux soit passer par une IA " +
+        "qui te pose quelques questions pour comprendre ta situation, soit tout expliquer directement " +
+        "sans IA.\n\nSi un admin doit intervenir, tu reçois un **salon textuel privé** avec le staff.\n\n" +
+        "⚠️ **Un ticket n'est jamais prioritaire** — le staff répond quand il peut.\n" +
+        "⚠️ Si tu passes par l'IA, la conversation est analysée par une IA.\n" +
+        "⏳ Limite : 1 ticket tous les 3 jours par personne."
     );
   const row = new ActionRowBuilder().addComponents(
     new ButtonBuilder().setCustomId(OPEN_BUTTON_ID).setLabel("Prendre un ticket").setEmoji("🎫").setStyle(ButtonStyle.Primary)
@@ -49,35 +54,16 @@ function buildPanelMessage() {
   return { embeds: [embed], components: [row] };
 }
 
-// Jours proposés pour le RDV : toujours relatifs à "maintenant" au moment où
-// le menu est construit (pas un message statique édité périodiquement) —
-// ça suffit à donner des créneaux toujours à jour sans tâche de fond.
-function buildDayOptions() {
-  const now = new Date();
-  const options = [];
-  for (let i = 0; i <= RDV_DAYS_AHEAD; i++) {
-    const d = new Date(now);
-    d.setDate(d.getDate() + i);
-    const iso = d.toISOString().slice(0, 10);
-    const label =
-      i === 0 ? "Aujourd'hui" : i === 1 ? "Demain" : d.toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long" });
-    options.push({ label: label.slice(0, 100), value: iso });
-  }
-  return options;
+function buildModeChoiceRow() {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId(MODE_AI_ID).setLabel("Passer par l'IA").setEmoji("🤖").setStyle(ButtonStyle.Primary),
+    new ButtonBuilder().setCustomId(MODE_NOAI_ID).setLabel("Sans IA").setEmoji("⏭️").setStyle(ButtonStyle.Secondary)
+  );
 }
 
-function buildHourOptions(dayISO) {
-  const now = new Date();
-  const isToday = dayISO === now.toISOString().slice(0, 10);
-  const options = [];
-  for (let h = RDV_HOUR_START; h <= RDV_HOUR_END; h++) {
-    if (isToday && h <= now.getHours()) continue;
-    options.push({ label: `${h}h00`, value: String(h) });
-  }
-  if (options.length === 0) {
-    options.push({ label: "Aucun créneau restant ce jour-là", value: "none" });
-  }
-  return options.slice(0, 25);
+function sanitizeChannelName(name) {
+  const cleaned = String(name).toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
+  return `ticket-${cleaned || "membre"}`.slice(0, 90);
 }
 
 // Tickets partage le même compte Discord (même Client, même token) que la
@@ -90,40 +76,43 @@ function startTicketsBot(modBot) {
     return;
   }
 
-  let staffRoleId, panelChannelId, staffChannelId, geminiApiKey;
+  let staffRoleId, panelChannelId, geminiApiKey;
   try {
     staffRoleId = requireEnv("TICKETS_STAFF_ROLE_ID");
     panelChannelId = requireEnv("TICKETS_PANEL_CHANNEL_ID");
-    staffChannelId = requireEnv("TICKETS_STAFF_CHANNEL_ID");
     geminiApiKey = requireEnv("GEMINI_API_KEY");
   } catch (err) {
     console.error(`[tickets] ${err.message} — bot de tickets désactivé.`);
     return;
   }
-  const categoryId = process.env.TICKETS_CATEGORY_ID || null;
+  // Optionnels : le rôle "Ticket user" et la catégorie sont créés
+  // automatiquement s'ils ne sont pas fournis ; le salon staff n'est qu'une
+  // notification (plus de file d'attente ni de rendez-vous).
+  const configuredUserRoleId = process.env.TICKETS_USER_ROLE_ID || null;
+  const configuredCategoryId = process.env.TICKETS_CATEGORY_ID || null;
+  const staffChannelId = process.env.TICKETS_STAFF_CHANNEL_ID || null;
   const geminiModel = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
   const gemini = new GeminiClient(geminiApiKey, geminiModel);
 
-  // Fils de ticket en cours d'entretien avec l'IA — non persisté (comme
-  // l'historique IA de l'ancien système) : un ticket en plein entretien
-  // perdu au redémarrage est un cas limite acceptable, contrairement à la
-  // liste d'attente ci-dessous qui, elle, doit survivre.
-  /** @type {Map<string, {userId: string, username: string, history: {role: "user"|"model", text: string}[]}>} */
+  // Fils de ticket en cours (choix IA/sans IA, puis entretien) — non
+  // persisté : un entretien perdu au redémarrage est un cas limite acceptable,
+  // contrairement aux tickets ouverts ci-dessous qui, eux, doivent survivre.
+  /** @type {Map<string, {userId: string, username: string, started: boolean, history: {role: "user"|"model", text: string}[]}>} */
   const intakeByThread = new Map();
 
-  const ticketsState = loadJSON(STATE_FILE, { panelMessageId: null, queueMessageId: null });
+  const ticketsState = loadJSON(STATE_FILE, { panelMessageId: null, userRoleId: null, categoryId: null });
   function persistTicketsState() {
     saveJSON(STATE_FILE, ticketsState);
   }
 
-  /** @type {{ticketId: string, userId: string, username: string, summary: string, severity: number, preferredMode: "voice"|"text", createdAt: number, scheduledAt: number|null, meetingChannelId: string|null, awaitingJoinSince: number|null}[]} */
-  let queueEntries = loadJSON(QUEUE_FILE, []);
-  function persistQueue() {
-    saveJSON(QUEUE_FILE, queueEntries);
+  /** @type {{channelId: string, userId: string, username: string, summary: string, severity: number|null, viaAi: boolean, createdAt: number}[]} */
+  let openTickets = loadJSON(OPEN_FILE, []);
+  function persistOpenTickets() {
+    saveJSON(OPEN_FILE, openTickets);
   }
-  function removeFromQueue(ticketId) {
-    queueEntries = queueEntries.filter((e) => e.ticketId !== ticketId);
-    persistQueue();
+  function removeOpenTicket(channelId) {
+    openTickets = openTickets.filter((t) => t.channelId !== channelId);
+    persistOpenTickets();
   }
 
   const cooldownByUser = new Map(Object.entries(loadJSON(COOLDOWN_FILE, {})));
@@ -140,24 +129,23 @@ function startTicketsBot(modBot) {
     for (const intake of intakeByThread.values()) {
       if (intake.userId === userId) return true;
     }
-    return queueEntries.some((e) => e.userId === userId);
+    return openTickets.some((t) => t.userId === userId);
   }
 
   function isStaff(interaction) {
     return Boolean(interaction.member?.roles.cache.has(staffRoleId));
   }
 
-  // Le client de modération a déjà tous les intents dont tickets a besoin
-  // (Guilds, GuildMessages, MessageContent, GuildVoiceStates) — rien à
-  // ajouter. `.once`/`.on` supportent plusieurs listeners indépendants sur
-  // le même événement, donc attacher les nôtres ici n'écrase rien de ce
-  // que moderation-bot.js y a déjà mis.
   const client = modBot.client;
 
   async function ensurePanelPosted(channel) {
     if (ticketsState.panelMessageId) {
       const existing = await channel.messages.fetch(ticketsState.panelMessageId).catch(() => null);
-      if (existing) return;
+      if (existing) {
+        // Met à jour le texte du panneau existant (le système a changé).
+        await existing.edit(buildPanelMessage()).catch(() => {});
+        return;
+      }
     }
     const sent = await channel.send(buildPanelMessage()).catch((err) => {
       console.error("[tickets] Impossible de poster le panneau automatiquement :", err);
@@ -169,44 +157,64 @@ function startTicketsBot(modBot) {
     }
   }
 
-  function buildQueueMessage() {
-    const embed = new EmbedBuilder().setTitle(QUEUE_TITLE);
-    if (queueEntries.length === 0) {
-      embed.setDescription("Personne en attente actuellement.");
-      return { embeds: [embed], components: [] };
+  // Rôle "Ticket user" : donné à la personne tant que son ticket est ouvert,
+  // retiré à la fermeture. Fourni par TICKETS_USER_ROLE_ID, sinon retrouvé
+  // (ID mémorisé, puis par nom) ou créé automatiquement.
+  async function ensureUserRole(guild) {
+    const knownId = configuredUserRoleId || ticketsState.userRoleId;
+    if (knownId) {
+      const role = guild.roles.cache.get(knownId) ?? (await guild.roles.fetch(knownId).catch(() => null));
+      if (role) return role;
     }
-
-    // Tri croissant par gravité : le plus grave (5) se retrouve en bas du
-    // message, le moins grave (1) en haut — demandé tel quel.
-    const sorted = [...queueEntries].sort((a, b) => a.severity - b.severity);
-    const lines = sorted.map((e) => {
-      const when = e.scheduledAt
-        ? `📅 ${new Date(e.scheduledAt).toLocaleString("fr-FR")}`
-        : e.meetingChannelId
-          ? `⏳ en attente dans <#${e.meetingChannelId}>`
-          : "pas encore planifié";
-      return `**${e.username}** — gravité **${e.severity}/5** — ${when}\n> ${e.summary}`;
-    });
-    embed.setDescription(lines.join("\n\n"));
-
-    const unscheduled = sorted.filter((e) => !e.scheduledAt && !e.meetingChannelId);
-    const components = [];
-    if (unscheduled.length > 0) {
-      components.push(
-        new ActionRowBuilder().addComponents(
-          new StringSelectMenuBuilder()
-            .setCustomId(RDV_PICK_ID)
-            .setPlaceholder("Planifier un rendez-vous pour...")
-            .addOptions(
-              unscheduled.slice(0, 25).map((e) => ({ label: `${e.username} (gravité ${e.severity})`.slice(0, 100), value: e.ticketId }))
-            )
-        )
-      );
+    let role = guild.roles.cache.find((r) => r.name === USER_ROLE_NAME);
+    if (!role) {
+      role = await guild.roles
+        .create({ name: USER_ROLE_NAME, mentionable: false, reason: "Rôle des membres ayant un ticket ouvert" })
+        .catch((err) => {
+          console.error("[tickets] Échec création du rôle Ticket user :", err);
+          return null;
+        });
     }
-    return { embeds: [embed], components };
+    if (role) {
+      ticketsState.userRoleId = role.id;
+      persistTicketsState();
+    }
+    return role;
   }
 
-  async function refreshQueueDisplay() {
+  // Catégorie qui contient les salons de tickets : fournie par
+  // TICKETS_CATEGORY_ID, sinon retrouvée/créée (invisible pour @everyone).
+  async function ensureCategory(guild) {
+    const knownId = configuredCategoryId || ticketsState.categoryId;
+    if (knownId) {
+      const cat = guild.channels.cache.get(knownId) ?? (await guild.channels.fetch(knownId).catch(() => null));
+      if (cat) return cat;
+    }
+    let category = guild.channels.cache.find((c) => c.type === ChannelType.GuildCategory && c.name === CATEGORY_NAME);
+    if (!category) {
+      category = await guild.channels
+        .create({
+          name: CATEGORY_NAME,
+          type: ChannelType.GuildCategory,
+          permissionOverwrites: [
+            { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
+            { id: staffRoleId, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory] },
+          ],
+        })
+        .catch((err) => {
+          console.error("[tickets] Échec création de la catégorie tickets :", err);
+          return null;
+        });
+    }
+    if (category) {
+      ticketsState.categoryId = category.id;
+      persistTicketsState();
+    }
+    return category;
+  }
+
+  async function notifyStaff(channel, ticket) {
+    if (!staffChannelId) return;
     const staffChannel =
       client.channels.cache.get(staffChannelId) ??
       (await client.channels.fetch(staffChannelId).catch((err) => {
@@ -215,113 +223,119 @@ function startTicketsBot(modBot) {
       }));
     if (!staffChannel) return;
 
-    const payload = buildQueueMessage();
-    if (ticketsState.queueMessageId) {
-      const existing = await staffChannel.messages.fetch(ticketsState.queueMessageId).catch(() => null);
-      if (existing) {
-        await existing.edit(payload).catch(() => {});
-        return;
-      }
-    }
-    const sent = await staffChannel.send(payload).catch((err) => {
-      console.error("[tickets] Échec envoi du message de file d'attente :", err);
-      return null;
-    });
-    if (sent) {
-      ticketsState.queueMessageId = sent.id;
-      persistTicketsState();
-    }
+    const embed = new EmbedBuilder()
+      .setTitle("🎫 Nouveau ticket")
+      .setDescription(ticket.summary.slice(0, 1000))
+      .addFields(
+        { name: "Membre", value: `<@${ticket.userId}>`, inline: true },
+        { name: "Salon", value: `${channel}`, inline: true },
+        { name: "Analyse", value: ticket.viaAi ? `IA — gravité ${ticket.severity}/5` : "Sans IA", inline: true }
+      );
+    // Pas de ping du rôle staff : un ticket n'est pas prioritaire.
+    await staffChannel.send({ embeds: [embed] }).catch(() => {});
   }
 
-  async function createMeetingChannel(guild, entry) {
-    const isVoice = entry.preferredMode === "voice";
-    const accessPerms = isVoice
-      ? [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect, PermissionFlagsBits.SendMessages]
-      : [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory];
+  // Crée le salon textuel privé du ticket, donne le rôle "Ticket user" et
+  // enregistre le ticket comme ouvert. Renvoie le salon, ou null en cas d'échec.
+  async function createTicketChannel(guild, { userId, username, summary, severity, viaAi }) {
+    const member = await guild.members.fetch(userId).catch(() => null);
+    if (!member) return null;
+
+    const role = await ensureUserRole(guild);
+    if (role) {
+      await member.roles.add(role).catch((err) => console.error("[tickets] Échec attribution du rôle Ticket user :", err));
+    }
+
+    const category = await ensureCategory(guild);
+    const access = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory];
 
     const channel = await guild.channels
       .create({
-        name: `${isVoice ? "🔊" : "💬"}-rdv-${entry.username}`.slice(0, 90),
-        type: isVoice ? ChannelType.GuildVoice : ChannelType.GuildText,
-        parent: categoryId,
+        name: sanitizeChannelName(username),
+        type: ChannelType.GuildText,
+        parent: category?.id ?? null,
+        topic: `Ticket de ${username} — ${viaAi ? `analysé par IA, gravité ${severity}/5` : "sans IA"} — non prioritaire`.slice(0, 1024),
         permissionOverwrites: [
           { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
-          { id: entry.userId, allow: accessPerms },
-          { id: staffRoleId, allow: accessPerms },
+          { id: userId, allow: access },
+          { id: staffRoleId, allow: access },
         ],
       })
       .catch((err) => {
-        console.error("[tickets] Échec création du salon de rendez-vous :", err);
+        console.error("[tickets] Échec création du salon de ticket :", err);
         return null;
       });
-    if (!channel) return null;
 
-    entry.meetingChannelId = channel.id;
-    entry.awaitingJoinSince = Date.now();
-    persistQueue();
+    if (!channel) {
+      if (role) await member.roles.remove(role).catch(() => {});
+      return null;
+    }
 
+    const ticket = { channelId: channel.id, userId, username, summary, severity: viaAi ? severity : null, viaAi, createdAt: Date.now() };
+    openTickets.push(ticket);
+    persistOpenTickets();
+
+    const embed = new EmbedBuilder()
+      .setTitle("🎫 Ticket ouvert")
+      .setDescription(summary.slice(0, 1500))
+      .addFields({ name: "Analyse", value: viaAi ? `IA — gravité ${severity}/5` : "Sans IA", inline: true });
     const closeRow = new ActionRowBuilder().addComponents(
-      new ButtonBuilder().setCustomId(CLOSE_MEETING_ID).setLabel("Fermer").setEmoji("🔒").setStyle(ButtonStyle.Danger)
+      new ButtonBuilder().setCustomId(CLOSE_TICKET_ID).setLabel("Terminé").setEmoji("✅").setStyle(ButtonStyle.Success)
     );
     await channel
       .send({
-        content:
-          `<@${entry.userId}> <@&${staffRoleId}> C'est l'heure du rendez-vous ! Tu as **10 minutes** pour ` +
-          `${isVoice ? "rejoindre ce salon vocal" : "écrire ici"}, sinon le rendez-vous est annulé.`,
+        content: `<@${userId}> ton salon de ticket est prêt. Le staff y a accès.\n\n${NOT_PRIORITY_NOTICE}`,
+        embeds: [embed],
         components: [closeRow],
       })
       .catch(() => {});
 
+    await notifyStaff(channel, ticket);
     return channel;
   }
 
-  async function handleMeetingJoined(entry) {
-    removeFromQueue(entry.ticketId);
-    await refreshQueueDisplay();
-  }
+  // Ticket terminé : retire le rôle (sauf si la personne a un autre ticket
+  // ouvert), supprime le salon et oublie le ticket.
+  async function closeTicket(guild, ticket, channel) {
+    removeOpenTicket(ticket.channelId);
 
-  async function cancelMissedAppointment(guild, entry) {
-    const channel =
-      guild.channels.cache.get(entry.meetingChannelId) ?? (await guild.channels.fetch(entry.meetingChannelId).catch(() => null));
-    await channel?.delete().catch(() => {});
-    removeFromQueue(entry.ticketId);
-    await refreshQueueDisplay();
-
-    const user = await client.users.fetch(entry.userId).catch(() => null);
-    await user
-      ?.send(
-        `⏳ Tu as manqué ton rendez-vous de ticket sur **${guild.name}** — il a été annulé. ` +
-          "Tu pourras reprendre un ticket après le délai habituel."
-      )
-      .catch(() => {});
-
-    if (modBot?.applyStrike) {
-      await modBot
-        .applyStrike({
-          guildId: guild.id,
-          userId: entry.userId,
-          reason: "Rendez-vous de ticket manqué (absence dans les 10 minutes).",
-        })
-        .catch((err) => console.error("[tickets] Échec avertissement (rdv manqué) :", err));
-    }
-  }
-
-  // Vérifie toutes les minutes : crée le salon de rendez-vous à l'heure
-  // prévue, et annule ceux où personne ne s'est présenté dans les 10 min.
-  // Basé sur l'état persisté (queueEntries), pas un setTimeout par ticket —
-  // survit à un redémarrage pile pendant l'attente.
-  async function checkSchedule(guild) {
-    const now = Date.now();
-    for (const entry of [...queueEntries]) {
-      if (entry.scheduledAt && !entry.meetingChannelId && now >= entry.scheduledAt) {
-        await createMeetingChannel(guild, entry);
-        await refreshQueueDisplay();
-        continue;
-      }
-      if (entry.meetingChannelId && entry.awaitingJoinSince && now - entry.awaitingJoinSince >= APPOINTMENT_JOIN_TIMEOUT_MS) {
-        await cancelMissedAppointment(guild, entry);
+    if (!openTickets.some((t) => t.userId === ticket.userId)) {
+      const role = await ensureUserRole(guild);
+      const member = await guild.members.fetch(ticket.userId).catch(() => null);
+      if (role && member) {
+        await member.roles.remove(role).catch((err) => console.error("[tickets] Échec retrait du rôle Ticket user :", err));
       }
     }
+
+    const target = channel ?? (await guild.channels.fetch(ticket.channelId).catch(() => null));
+    await target?.delete("Ticket terminé").catch((err) => console.error("[tickets] Échec suppression du salon de ticket :", err));
+  }
+
+  // Termine un entretien (IA ou sans IA) qui doit aller au staff : crée le
+  // salon, prévient dans le fil, archive le fil.
+  async function escalateToChannel(guild, thread, intake, { summary, severity, viaAi }) {
+    intakeByThread.delete(thread.id);
+    const channel = await createTicketChannel(guild, {
+      userId: intake.userId,
+      username: intake.username,
+      summary,
+      severity,
+      viaAi,
+    });
+
+    if (!channel) {
+      // Pas de salon créé : on rend la possibilité de réessayer plutôt que
+      // de bloquer la personne 3 jours pour une erreur de notre côté.
+      cooldownByUser.delete(intake.userId);
+      persistCooldown();
+      await thread.send("❌ Je n'ai pas réussi à créer ton salon de ticket. Réessaie plus tard ou préviens le staff.").catch(() => {});
+      await thread.setArchived(true, "Échec création du salon de ticket").catch(() => {});
+      return null;
+    }
+
+    await thread.send(`✅ Ton salon de ticket est ouvert : ${channel}\n\n${NOT_PRIORITY_NOTICE}`).catch(() => {});
+    await thread.setArchived(true, "Ticket transféré dans un salon dédié").catch(() => {});
+    return channel;
   }
 
   client.once("clientReady", async () => {
@@ -340,19 +354,16 @@ function startTicketsBot(modBot) {
       console.error(`[tickets] Salon TICKETS_PANEL_CHANNEL_ID (${panelChannelId}) introuvable.`);
     }
 
-    await refreshQueueDisplay();
-
     const guild = client.guilds.cache.first();
     if (guild) {
-      checkSchedule(guild).catch((err) => console.error("[tickets] Erreur vérification RDV :", err));
-      setInterval(() => {
-        checkSchedule(guild).catch((err) => console.error("[tickets] Erreur vérification RDV :", err));
-      }, APPOINTMENT_CHECK_INTERVAL_MS);
+      await ensureUserRole(guild);
+      await ensureCategory(guild);
     }
   });
 
   client.on("interactionCreate", async (interaction) => {
     try {
+      // --- Ouverture : crée le fil et propose IA / sans IA ---
       if (interaction.isButton() && interaction.customId === OPEN_BUTTON_ID) {
         const remaining = remainingCooldownMs(interaction.user.id);
         if (remaining > 0) {
@@ -364,7 +375,7 @@ function startTicketsBot(modBot) {
           return;
         }
         if (isUserBusy(interaction.user.id)) {
-          await interaction.reply({ content: "Tu as déjà un ticket en cours ou en attente.", ephemeral: true });
+          await interaction.reply({ content: "Tu as déjà un ticket en cours.", ephemeral: true });
           return;
         }
 
@@ -390,112 +401,106 @@ function startTicketsBot(modBot) {
         persistCooldown();
         intakeByThread.set(thread.id, {
           userId: interaction.user.id,
-          username: interaction.user.tag ?? interaction.user.username,
+          username: interaction.user.username,
+          started: false,
           history: [],
         });
 
         await thread
-          .send(
-            `${interaction.user} ⚠️ **Ce ticket est analysé par une IA.** Décris ta situation, elle va te poser ` +
-              "des questions pour tout comprendre avant de juger si un admin doit intervenir."
-          )
+          .send({
+            content:
+              `${interaction.user} comment veux-tu procéder ?\n\n` +
+              "🤖 **Passer par l'IA** : elle te pose des questions pour comprendre ta situation (la conversation " +
+              "est analysée par une IA) et peut régler certains cas toute seule.\n" +
+              "⏭️ **Sans IA** : tu expliques ton problème directement et le staff reçoit ton ticket tel quel.\n\n" +
+              NOT_PRIORITY_NOTICE,
+            components: [buildModeChoiceRow()],
+          })
           .catch(() => {});
 
         await interaction.reply({ content: `Ton ticket est ouvert : ${thread}`, ephemeral: true });
         return;
       }
 
-      if (interaction.isStringSelectMenu() && interaction.customId === RDV_PICK_ID) {
-        if (!isStaff(interaction)) {
-          await interaction.reply({ content: "Réservé au staff.", ephemeral: true });
+      // --- Choix : passer par l'IA ---
+      if (interaction.isButton() && interaction.customId === MODE_AI_ID) {
+        const intake = intakeByThread.get(interaction.channelId);
+        if (!intake || intake.userId !== interaction.user.id) {
+          await interaction.reply({ content: "Ce choix est réservé à la personne qui a ouvert le ticket.", ephemeral: true });
           return;
         }
-        const ticketId = interaction.values[0];
-        const entry = queueEntries.find((e) => e.ticketId === ticketId);
-        if (!entry) {
-          await interaction.reply({ content: "Ce ticket n'est plus dans la liste.", ephemeral: true });
-          return;
-        }
-        const daySelect = new StringSelectMenuBuilder()
-          .setCustomId(`${RDV_DAY_PREFIX}:${ticketId}`)
-          .setPlaceholder("Choisis un jour")
-          .addOptions(buildDayOptions());
-        await interaction.reply({
-          content: `Planification du rendez-vous pour **${entry.username}** — étape 1/2 : choisis un jour.`,
-          components: [new ActionRowBuilder().addComponents(daySelect)],
-          ephemeral: true,
-        });
-        return;
-      }
-
-      if (interaction.isStringSelectMenu() && interaction.customId.startsWith(`${RDV_DAY_PREFIX}:`)) {
-        if (!isStaff(interaction)) {
-          await interaction.reply({ content: "Réservé au staff.", ephemeral: true });
-          return;
-        }
-        const ticketId = interaction.customId.slice(RDV_DAY_PREFIX.length + 1);
-        const dayISO = interaction.values[0];
-        const hourSelect = new StringSelectMenuBuilder()
-          .setCustomId(`${RDV_HOUR_PREFIX}:${ticketId}:${dayISO}`)
-          .setPlaceholder("Choisis une heure")
-          .addOptions(buildHourOptions(dayISO));
+        intake.started = true;
         await interaction.update({
-          content: `Planification du rendez-vous — étape 2/2 : choisis une heure (${dayISO}).`,
-          components: [new ActionRowBuilder().addComponents(hourSelect)],
-        });
-        return;
-      }
-
-      if (interaction.isStringSelectMenu() && interaction.customId.startsWith(`${RDV_HOUR_PREFIX}:`)) {
-        if (!isStaff(interaction)) {
-          await interaction.reply({ content: "Réservé au staff.", ephemeral: true });
-          return;
-        }
-        const [, ticketId, dayISO] = interaction.customId.split(":");
-        const hourValue = interaction.values[0];
-        if (hourValue === "none") {
-          await interaction.update({ content: "Aucun créneau ce jour-là, relance la planification.", components: [] });
-          return;
-        }
-
-        const entry = queueEntries.find((e) => e.ticketId === ticketId);
-        if (!entry) {
-          await interaction.update({ content: "Ce ticket n'est plus dans la liste.", components: [] });
-          return;
-        }
-
-        const scheduledDate = new Date(`${dayISO}T${hourValue.padStart(2, "0")}:00:00`);
-        entry.scheduledAt = scheduledDate.getTime();
-        persistQueue();
-        await refreshQueueDisplay();
-
-        await interaction.update({
-          content: `✅ Rendez-vous fixé pour **${entry.username}** le ${scheduledDate.toLocaleString("fr-FR")}.`,
+          content:
+            `${interaction.user} ⚠️ **Cette conversation est analysée par une IA.** Décris ta situation, elle va te ` +
+            "poser des questions avant de juger si un admin doit intervenir.\n\n" +
+            "Même si un admin doit intervenir, **ton ticket ne sera pas prioritaire**.",
           components: [],
         });
-
-        const user = await client.users.fetch(entry.userId).catch(() => null);
-        await user
-          ?.send(
-            `📅 Ton rendez-vous de ticket sur **${interaction.guild.name}** est fixé au ` +
-              `**${scheduledDate.toLocaleString("fr-FR")}**. Un salon sera créé à ce moment-là, tu auras ` +
-              "10 minutes pour t'y présenter."
-          )
-          .catch(() => {});
         return;
       }
 
-      if (interaction.isButton() && interaction.customId === CLOSE_MEETING_ID) {
-        const entry = queueEntries.find((e) => e.meetingChannelId === interaction.channelId);
-        const allowed = (entry && entry.userId === interaction.user.id) || isStaff(interaction);
-        if (!allowed) {
-          await interaction.reply({ content: "Tu ne peux pas fermer ce salon.", ephemeral: true });
+      // --- Choix : sans IA (une fenêtre pour décrire le problème) ---
+      if (interaction.isButton() && interaction.customId === MODE_NOAI_ID) {
+        const intake = intakeByThread.get(interaction.channelId);
+        if (!intake || intake.userId !== interaction.user.id) {
+          await interaction.reply({ content: "Ce choix est réservé à la personne qui a ouvert le ticket.", ephemeral: true });
           return;
         }
-        if (entry) removeFromQueue(entry.ticketId);
-        await interaction.reply("🔒 Fermeture...");
-        await interaction.channel.delete().catch(() => {});
-        await refreshQueueDisplay();
+        const modal = new ModalBuilder()
+          .setCustomId(NOAI_MODAL_ID)
+          .setTitle("Ticket sans IA")
+          .addComponents(
+            new ActionRowBuilder().addComponents(
+              new TextInputBuilder()
+                .setCustomId(NOAI_INPUT_ID)
+                .setLabel("Décris ton problème (non prioritaire)")
+                .setStyle(TextInputStyle.Paragraph)
+                .setMaxLength(1500)
+                .setRequired(true)
+            )
+          );
+        await interaction.showModal(modal);
+        return;
+      }
+
+      if (interaction.isModalSubmit() && interaction.customId === NOAI_MODAL_ID) {
+        const intake = intakeByThread.get(interaction.channelId);
+        if (!intake || intake.userId !== interaction.user.id) {
+          await interaction.reply({ content: "Ce ticket n'est plus en attente.", ephemeral: true });
+          return;
+        }
+        const text = interaction.fields.getTextInputValue(NOAI_INPUT_ID).trim();
+        await interaction.deferReply({ ephemeral: true });
+
+        const channel = await escalateToChannel(interaction.guild, interaction.channel, intake, {
+          summary: text || "(pas de description)",
+          severity: null,
+          viaAi: false,
+        });
+        await interaction.editReply(
+          channel
+            ? `✅ Ton salon de ticket est ouvert : ${channel}\nRappel : un ticket sans IA n'est pas prioritaire.`
+            : "❌ Impossible de créer ton salon, réessaie plus tard."
+        );
+        return;
+      }
+
+      // --- Bouton "Terminé" dans le salon du ticket ---
+      if (interaction.isButton() && interaction.customId === CLOSE_TICKET_ID) {
+        const ticket = openTickets.find((t) => t.channelId === interaction.channelId);
+        const allowed = isStaff(interaction) || (ticket && ticket.userId === interaction.user.id);
+        if (!allowed) {
+          await interaction.reply({ content: "Tu ne peux pas fermer ce ticket.", ephemeral: true });
+          return;
+        }
+        await interaction.reply("✅ Ticket terminé, suppression du salon...");
+        if (ticket) {
+          await closeTicket(interaction.guild, ticket, interaction.channel);
+        } else {
+          // Salon orphelin (ticket plus connu du bot) : on le supprime quand même.
+          await interaction.channel.delete("Ticket terminé").catch(() => {});
+        }
         return;
       }
     } catch (err) {
@@ -509,40 +514,12 @@ function startTicketsBot(modBot) {
     }
   });
 
-  client.on("voiceStateUpdate", (oldState, newState) => {
-    const entry = queueEntries.find(
-      (e) =>
-        e.preferredMode === "voice" &&
-        e.meetingChannelId === newState.channelId &&
-        e.awaitingJoinSince &&
-        e.userId === newState.member?.id
-    );
-    if (entry) {
-      entry.awaitingJoinSince = null;
-      handleMeetingJoined(entry).catch((err) => console.error("[tickets] Erreur confirmation présence vocal :", err));
-    }
-  });
-
   client.on("messageCreate", async (message) => {
     if (message.author.bot) return;
 
-    // --- Quelqu'un se présente dans son salon de rendez-vous texte ---
-    const meetingEntry = queueEntries.find(
-      (e) =>
-        e.preferredMode === "text" &&
-        e.meetingChannelId === message.channelId &&
-        e.awaitingJoinSince &&
-        e.userId === message.author.id
-    );
-    if (meetingEntry) {
-      meetingEntry.awaitingJoinSince = null;
-      await handleMeetingJoined(meetingEntry);
-      return;
-    }
-
-    // --- Entretien IA dans un fil de ticket ---
+    // --- Entretien IA dans un fil de ticket (seulement si l'IA a été choisie) ---
     const intake = intakeByThread.get(message.channelId);
-    if (!intake || intake.userId !== message.author.id) return;
+    if (!intake || !intake.started || intake.userId !== message.author.id) return;
     if (!message.content.trim()) return;
 
     await message.channel.sendTyping().catch(() => {});
@@ -578,9 +555,8 @@ function startTicketsBot(modBot) {
 
     if (!analysis.done) return;
 
-    intakeByThread.delete(message.channelId);
-
     if (analysis.isMisuse) {
+      intakeByThread.delete(message.channelId);
       if (modBot?.applyStrike) {
         await modBot
           .applyStrike({
@@ -596,28 +572,19 @@ function startTicketsBot(modBot) {
     }
 
     if (!analysis.needsAdmin) {
+      intakeByThread.delete(message.channelId);
       await message.channel.send("🔒 Ticket résolu, il se ferme automatiquement.").catch(() => {});
       await message.channel.setArchived(true, "Ticket résolu par l'IA").catch(() => {});
       return;
     }
 
-    queueEntries.push({
-      ticketId: message.channelId,
-      userId: intake.userId,
-      username: intake.username,
+    // Un admin doit intervenir : salon privé + rôle "Ticket user" (pas de
+    // file d'attente ni de rendez-vous), et on insiste : pas prioritaire.
+    await escalateToChannel(message.guild, message.channel, intake, {
       summary: analysis.summary || "(pas de résumé)",
       severity: analysis.severity,
-      preferredMode: analysis.preferredMode,
-      createdAt: Date.now(),
-      scheduledAt: null,
-      meetingChannelId: null,
-      awaitingJoinSince: null,
+      viaAi: true,
     });
-    persistQueue();
-    await refreshQueueDisplay();
-
-    await message.channel.send("✅ Tu as été ajouté·e à la liste d'attente, le staff va te proposer un rendez-vous.").catch(() => {});
-    await message.channel.setArchived(true, "Intake terminé, en liste d'attente").catch(() => {});
   });
 
   // Pas de client.login() ici : c'est index.js qui le fait, une fois que
