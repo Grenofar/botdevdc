@@ -101,9 +101,14 @@ const prettify = (file) =>
     .trim()
     .replace(/^./, (c) => c.toUpperCase());
 
+// Ordre : FFMPEG_PATH (env) > binaire de ffmpeg-static S'IL existe vraiment > ffmpeg du système.
+// (npm peut bloquer le script d'installation de ffmpeg-static : le chemin est alors renvoyé mais le fichier est absent.)
 let FFMPEG = "ffmpeg";
 try {
-  FFMPEG = require("ffmpeg-static") || "ffmpeg";
+  const envPath = process.env.FFMPEG_PATH;
+  const staticPath = require("ffmpeg-static");
+  if (envPath) FFMPEG = envPath;
+  else if (staticPath && fs.existsSync(staticPath)) FFMPEG = staticPath;
 } catch {
   /* ffmpeg système */
 }
