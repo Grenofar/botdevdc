@@ -28,7 +28,6 @@ const BROWSE_MENU_ID = "repostore_pick";
 const BROWSE_PAGE_PREFIX = "repostore_page:";
 const BROWSE_INFO_ID = "repostore_info";
 
-const DEFAULT_MAX_LINES = 5000;
 const BYTES_PER_LINE = 40; // estimation moyenne : GitHub ne donne que des octets par langage
 const IGNORED_LANGUAGES = new Set(["Jupyter Notebook"]); // énormes à cause des sorties, pas du code
 const DAILY_LIMIT = 3; // analyses IA par personne sur 24 h glissantes
@@ -55,7 +54,7 @@ function estimateLines(languages) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function buildPanelMessage(maxLines) {
+function buildPanelMessage() {
   const embed = new EmbedBuilder()
     .setColor(0x2ecc71)
     .setTitle("📦 Boutique de repos de la commu")
@@ -64,7 +63,6 @@ function buildPanelMessage(maxLines) {
         "avec un petit résumé dans la boutique.\n\n" +
         "**Conditions**\n" +
         "• Repo GitHub **public**, pas un fork, avec un vrai projet utile.\n" +
-        `• Projet compact : au-delà d'environ **${maxLines.toLocaleString("fr-FR")} lignes de code**, c'est refusé.\n` +
         "• Les repos spam, vides, suspects ou inappropriés sont refusés.\n" +
         `• ${DAILY_LIMIT} demandes par jour maximum. **Les liens sont analysés par une IA.**\n\n` +
         "🔎 Clique sur **Parcourir** pour voir et ouvrir les repos déjà publiés par la commu."
@@ -99,7 +97,6 @@ function startRepoStoreBot(modBot) {
   }
   const githubToken = envAny("GITHUB_TOKEN"); // optionnel, sans permission
   const geminiModel = envAny("GEMINI_MODEL") || "gemini-3.5-flash-lite";
-  const maxLines = Number(envAny("REPO_STORE_MAX_LINES")) > 0 ? Number(envAny("REPO_STORE_MAX_LINES")) : DEFAULT_MAX_LINES;
   const client = modBot.client;
 
   const state = loadJSON(STATE_FILE, { panelMessageId: null });
@@ -304,7 +301,7 @@ function startRepoStoreBot(modBot) {
   }
 
   async function ensurePanelPosted(channel) {
-    const payload = buildPanelMessage(maxLines);
+    const payload = buildPanelMessage();
     if (state.panelMessageId) {
       const existing = await channel.messages.fetch(state.panelMessageId).catch(() => null);
       if (existing) {
@@ -471,13 +468,7 @@ function startRepoStoreBot(modBot) {
             return;
           }
           const lines = estimateLines(langRes.data);
-          if (lines > maxLines) {
-            await interaction.editReply(
-              `❌ Ce repo est trop gros pour la boutique : environ **${lines.toLocaleString("fr-FR")} lignes** de code ` +
-                `(limite : ${maxLines.toLocaleString("fr-FR")}). La boutique accueille des projets compacts.`
-            );
-            return;
-          }
+          // Plus de limite de taille : le nombre de lignes n'est qu'indicatif (affiché sur la fiche).
 
           const store = await resolveChannel(storeChannelId, "REPO_STORE");
           if (!store) {
