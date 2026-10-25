@@ -17,6 +17,13 @@ const PROFILE_MENU_ID = "welcome_profile";
 const PROFILE_DEV = "dev";
 const PROFILE_NODEV = "nodev";
 const ROLE_NAMES = { [PROFILE_DEV]: "Dev (non vérifié)", [PROFILE_NODEV]: "Non-dev" };
+const NOTIF_MENU_ID = "welcome_notifs";
+// Rôles de notification : un rôle différent par type de ping (créés à la demande, mentionnables).
+const NOTIFS = {
+  annonces: { name: "🔔 Annonces", label: "Annonces", emoji: "📢", description: "Nouveautés et infos importantes du serveur", color: 0x5865f2, env: "WELCOME_ROLE_ANNOUNCE_ID" },
+  giveaways: { name: "🎁 Giveaways", label: "Giveaways", emoji: "🎁", description: "Concours et cadeaux", color: 0xeb459e, env: "WELCOME_ROLE_GIVEAWAY_ID" },
+  bugs: { name: "🐛 Bugs", label: "Bugs", emoji: "🐛", description: "Bugs connus, correctifs et maintenance", color: 0xed4245, env: "WELCOME_ROLE_BUGS_ID" },
+};
 const RULES_TITLE = "📜 Règlement du serveur";
 const BRAND_COLOR = 0x5865f2;
 const ANNOUNCED_FILE = "welcome-announced.json";
@@ -46,8 +53,9 @@ function startWelcomeBot() {
 
   // Retient l'ID du message de règles plutôt que de le rechercher parmi
   // les derniers messages à chaque redémarrage.
-  const welcomeState = loadJSON(STATE_FILE, { rulesMessageId: null, profileRoles: {} });
+  const welcomeState = loadJSON(STATE_FILE, { rulesMessageId: null, profileRoles: {}, notifRoles: {} });
   if (!welcomeState.profileRoles) welcomeState.profileRoles = {};
+  if (!welcomeState.notifRoles) welcomeState.notifRoles = {};
   function persistWelcomeState() {
     saveJSON(STATE_FILE, welcomeState);
   }
@@ -73,8 +81,8 @@ function startWelcomeBot() {
         {
           name: "🛡️ Modération automatisée",
           value:
-            "Une IA surveille les messages du serveur en continu. 1ʳᵉ infraction = avertissement " +
-            "en message privé, 2ᵉ = bannissement automatique.",
+            "Une IA surveille les messages du serveur en continu. 1ʳᵉ et 2ᵉ infractions = avertissement " +
+            "en message privé, 3ᵉ = bannissement automatique.",
         },
         {
           name: "🚨 Protection anti-raid",
@@ -89,6 +97,12 @@ function startWelcomeBot() {
             "Avant d'accepter, choisis dans le menu ci-dessous si tu es **développeur ou non** (deux rôles différents). " +
             "Les devs sont ensuite guidés vers un ticket automatisé pour obtenir le rôle **Dev** vérifié, " +
             "puis choisissent leurs langages de programmation.",
+        },
+        {
+          name: "🔔 Notifications (facultatif)",
+          value:
+            "Choisis dans le second menu ce que tu veux recevoir : **Annonces**, **Giveaways** et/ou **Bugs**. " +
+            "Chaque type a son propre rôle : tu ne seras ping que pour ce qui t'intéresse, et tu peux changer quand tu veux.",
         }
       )
       .setFooter({ text: `${guild.name} · Règlement officiel`, iconURL })
@@ -105,6 +119,16 @@ function startWelcomeBot() {
           { label: "Je ne suis pas développeur", value: PROFILE_NODEV, emoji: "🙂", description: "Accès au serveur sans le rôle Dev" }
         )
     );
+    const notifRow = new ActionRowBuilder().addComponents(
+      new StringSelectMenuBuilder()
+        .setCustomId(NOTIF_MENU_ID)
+        .setPlaceholder("🔔 Notifications : annonces, giveaways, bugs (facultatif)")
+        .setMinValues(0)
+        .setMaxValues(Object.keys(NOTIFS).length)
+        .addOptions(
+          Object.entries(NOTIFS).map(([key, n]) => ({ label: n.label, value: key, emoji: n.emoji, description: n.description }))
+        )
+    );
     const row = new ActionRowBuilder().addComponents(
       new ButtonBuilder()
         .setCustomId(VERIFY_BUTTON_ID)
@@ -112,7 +136,7 @@ function startWelcomeBot() {
         .setEmoji("✅")
         .setStyle(ButtonStyle.Success)
     );
-    return { embeds: [embed], components: [menuRow, row] };
+    return { embeds: [embed], components: [menuRow, notifRow, row] };
   }
 
   async function ensureRulesPosted(channel) {
@@ -205,6 +229,24 @@ function startWelcomeBot() {
     persistWelcomeState();
     return role;
   }
+  // Rôles de notification : ID depuis l'env, sinon mémorisé, sinon trouvé par nom, sinon créé.
+  async function ensureNotifRole(guild, key) {
+    const def = NOTIFS[key];
+    const known = [process.env[def.env], welcomeState.notifRoles[key]].filter(Boolean).map((id) => guild.roles.cache.get(id)).find(Boolean);
+    if (known) return known;
+    await guild.roles.fetch().catch(() => {});
+    let role = guild.roles.cache.find((r) => !r.managed && r.name.toLowerCase() === def.name.toLowerCase());
+    role ??= await guild.roles.create({
+      name: def.name,
+      colors: { primaryColor: def.color },
+      mentionable: true, // nécessaire pour pouvoir ping le rôle
+      reason: "Rôle de notification (accueil)",
+    });
+    welcomeState.notifRoles[key] = role.id;
+    persistWelcomeState();
+    return role;
+  }
+
   const currentProfile = (member) => {
     for (const kind of [PROFILE_DEV, PROFILE_NODEV]) {
       const id = envRoleIds[kind] || welcomeState.profileRoles[kind];
@@ -242,6 +284,27 @@ function startWelcomeBot() {
         await interaction.editReply(
           `Profil enregistré : **${role.name}**. ` +
             (member.roles.cache.has(verifiedRoleId) ? "" : "Tu peux maintenant cliquer sur **J'accepte les règles**.")
+        );
+        return;
+      }
+
+      // Menu notifications : la sélection devient l'état exact (cochés = ajoutés, décochés = retirés)
+      if (interaction.isStringSelectMenu() && interaction.customId === NOTIF_MENU_ID) {
+        await interaction.deferReply({ ephemeral: true });
+        const member = await interaction.guild.members.fetch(interaction.user.id);
+        const picked = new Set(interaction.values.filter((v) => NOTIFS[v]));
+        const active = [];
+        for (const key of Object.keys(NOTIFS)) {
+          const role = await ensureNotifRole(interaction.guild, key);
+          const has = member.roles.cache.has(role.id);
+          if (picked.has(key) && !has) await member.roles.add(role, "Notifications choisies");
+          else if (!picked.has(key) && has) await member.roles.remove(role, "Notifications retirées");
+          if (picked.has(key)) active.push(`<@&${role.id}>`);
+        }
+        await interaction.editReply(
+          active.length
+            ? `🔔 Notifications activées : ${active.join(" ")}\nRepasse dans le menu quand tu veux pour changer.`
+            : "🔕 Aucune notification : tu ne seras ping pour rien."
         );
         return;
       }
