@@ -259,6 +259,7 @@ function startAfkRadioBot(modBot) {
 
   const player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Play } });
   player.on("error", (err) => console.error("[afk] Erreur du lecteur :", err.message));
+  player.on("stateChange", (o, n) => console.log(`[afk] Lecteur : ${o.status} -> ${n.status}`));
 
   const findTrack = (layer, id) => (id ? catalogue[layer].find((t) => t.id === id) ?? null : null);
 
@@ -295,6 +296,8 @@ function startAfkRadioBot(modBot) {
 
     const proc = spawnAudio(ambiance, music, quickFailures); // après un échec rapide : serveur alternatif
     startedAt = Date.now();
+    console.log(`[afk] Lecture : musique « ${music?.label ?? "—"} » / ambiance « ${ambiance?.label ?? "—"} » (ffmpeg : ${FFMPEG})`);
+    proc.stdout.once("data", () => console.log("[afk] ffmpeg diffuse bien de l'audio."));
     proc.stderr.on("data", (d) => console.error("[afk] ffmpeg :", String(d).trim().slice(0, 300)));
     proc.on("error", (err) => console.error(`[afk] Impossible de lancer ffmpeg : ${err.message}`));
     proc.on("close", () => {
@@ -465,6 +468,7 @@ function startAfkRadioBot(modBot) {
     });
     const conn = connection;
     conn.subscribe(player);
+    conn.on("stateChange", (o, n) => console.log(`[afk] Connexion vocale : ${o.status} -> ${n.status}${n.closeCode ? ` (code ${n.closeCode})` : ""}`));
 
     conn.on(VoiceConnectionStatus.Disconnected, async () => {
       try {
@@ -604,6 +608,7 @@ function startAfkRadioBot(modBot) {
     guild = client.guilds.cache.first();
     if (!guild) return;
     catalogue = scanCatalogue(audioDir);
+    console.log("[afk] Dépendances vocales :\n" + generateDependencyReport());
     console.log(`[afk] ${catalogue.ambiance.length} ambiance(s), ${catalogue.musique.length} musique(s) trouvée(s).`);
 
     // Sélection sauvegardée introuvable (fichier supprimé…) : on l'oublie ; par défaut, 1re ambiance.
