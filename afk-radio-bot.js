@@ -30,14 +30,18 @@ const {
   ButtonStyle,
   ChannelType,
   EmbedBuilder,
+  ModalBuilder,
+  TextInputBuilder,
+  TextInputStyle,
   PermissionFlagsBits: P,
   StringSelectMenuBuilder,
   StringSelectMenuOptionBuilder,
 } = require("discord.js");
 const { loadJSON, saveJSON } = require("./store");
+const { GeminiClient } = require("./gemini");
 
 const STATE_FILE = "afk-radio-state.json";
-const DEFAULT_PANEL_CHANNEL_ID = "1563954718202658937";
+const LEGACY_PANEL_CHANNEL_ID = "1563954718202658937"; // ancien salon texte du panneau (migration)
 const VOICE_CHANNEL_NAME = "😴・AFK détente";
 const AUDIO_EXTS = [".mp3", ".ogg", ".wav", ".m4a", ".opus", ".flac", ".webm"];
 const MAX_TRACKS_PER_MENU = 24; // 25 options max par menu, dont « Aucun »
@@ -50,6 +54,17 @@ const BTN_VOL_DOWN = "afk_vol_down";
 const BTN_VOL_UP = "afk_vol_up";
 const BTN_SHUFFLE = "afk_shuffle";
 const BTN_STOP = "afk_stop";
+const BTN_REQUEST = "afk_request";
+const BTN_SKIP = "afk_skip";
+const MODAL_REQUEST = "afk_request_modal";
+const INPUT_SONG = "afk_song";
+const MAX_QUEUE = 5;
+const REQUEST_COOLDOWN_MS = 20_000;
+const MAX_REQUEST_SECONDS = 10 * 60;
+const APP_NAME = "DevFranceBot";
+const AUDIUS_BASE = process.env.AUDIUS_API_BASE || "https://discoveryprovider.audius.co";
+// Garde-fou local (en plus de l'IA) : mots clairement inappropriés dans une demande ou un titre.
+const BLOCKED = /\b(porn\w*|xxx|sex\w*|nsfw|hentai|onlyfans|nudes?|bite|chatte|salope|pute|enculé\w*|fuck\w*|bitch\w*|nigg\w*|cum|dick|pussy|rape|viol)\b/i;
 
 // Radios en ligne intégrées (SomaFM : stations gratuites, sans pub, sans compte ni clé d'API).
 // Aucun fichier à ajouter : ffmpeg lit directement ces URLs. Surchargeable avec AFK_BUILTIN_STREAMS=off.
@@ -154,6 +169,44 @@ function spawnAudio(ambiance, music, attempt = 0) {
   return spawn(FFMPEG, args, { stdio: ["ignore", "pipe", "pipe"] });
 }
 
+// --- Recherche de chansons (APIs publiques, aucun fichier) -------------------------
+async function getJSON(url, headers = {}) {
+  const res = await fetch(url, { headers: { Accept: "application/json", ...headers }, signal: AbortSignal.timeout(8000) });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+// Audius : morceaux COMPLETS, API gratuite (on crédite l'artiste dans le panneau).
+async function searchAudius(query) {
+  const headers = process.env.AUDIUS_API_KEY ? { Authorization: `Bearer ${process.env.AUDIUS_API_KEY}` } : {};
+  const data = await getJSON(`${AUDIUS_BASE}/v1/tracks/search?query=${encodeURIComponent(query)}&limit=6&app_name=${APP_NAME}`, headers);
+  return (data?.data ?? [])
+    .filter((t) => t?.id && t.is_streamable !== false && !t.is_delete && (!t.duration || t.duration <= MAX_REQUEST_SECONDS))
+    .slice(0, 3)
+    .map((t) => ({
+      title: String(t.title ?? "Sans titre").slice(0, 80),
+      artist: String(t.user?.name ?? "Artiste inconnu").slice(0, 60),
+      source: `${AUDIUS_BASE}/v1/tracks/${t.id}/stream?app_name=${APP_NAME}`,
+      provider: "Audius",
+      full: true,
+    }));
+}
+
+// Deezer : extraits de 30 s seulement (les morceaux complets ne sont pas diffusables par API). Exclut l'« explicit ».
+async function searchDeezer(query) {
+  const data = await getJSON(`https://api.deezer.com/search?q=${encodeURIComponent(query)}&limit=6`);
+  return (data?.data ?? [])
+    .filter((t) => t?.preview && !t.explicit_lyrics)
+    .slice(0, 3)
+    .map((t) => ({
+      title: String(t.title ?? "Sans titre").slice(0, 80),
+      artist: String(t.artist?.name ?? "Artiste inconnu").slice(0, 60),
+      source: t.preview,
+      provider: "Deezer",
+      full: false,
+    }));
+}
+
 // --- Bot ---------------------------------------------------------------------------
 function startAfkRadioBot(modBot) {
   if (!modBot?.client) {
@@ -180,7 +233,10 @@ function startAfkRadioBot(modBot) {
   } = voice;
 
   const client = modBot.client;
-  const panelChannelId = process.env.AFK_MUSIC_CHANNEL_ID || DEFAULT_PANEL_CHANNEL_ID;
+  // Le panneau est posté dans le chat intégré du salon vocal (sauf si AFK_MUSIC_CHANNEL_ID impose un salon texte).
+  const panelChannelOverride = process.env.AFK_MUSIC_CHANNEL_ID || null;
+  const geminiKey = process.env.GEMINI_API_KEY || null;
+  const gemini = geminiKey ? new GeminiClient(geminiKey, process.env.GEMINI_MODEL || "gemini-3.6-flash") : null;
   const audioDir = process.env.AFK_AUDIO_DIR || path.join(__dirname, "audio");
 
   const state = loadJSON(STATE_FILE, { panelMessageId: null, ambianceId: null, musicId: null, volume: 0.5 });
@@ -196,7 +252,10 @@ function startAfkRadioBot(modBot) {
   let quickFailures = 0;
   let startedAt = 0;
   let restartTimer = null;
+  let current = null; // chanson demandée en cours (prioritaire sur la radio de fond)
+  const queue = []; // chansons demandées en attente
   const lastUse = new Map();
+  const lastRequest = new Map();
 
   const player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Play } });
   player.on("error", (err) => console.error("[afk] Erreur du lecteur :", err.message));
@@ -224,7 +283,7 @@ function startAfkRadioBot(modBot) {
   function startPlayback() {
     stopProcess();
     const ambiance = findTrack("ambiance", state.ambianceId);
-    const music = findTrack("musique", state.musicId);
+    const music = current ?? findTrack("musique", state.musicId);
     if (!ambiance && !music) {
       player.stop(true);
       return;
@@ -241,6 +300,12 @@ function startAfkRadioBot(modBot) {
     proc.on("close", () => {
       if (ffmpegProc !== proc) return;
       ffmpegProc = null;
+      if (current) {
+        // Chanson demandée terminée (ou illisible) : on passe à la suivante, ou on revient à la radio.
+        if (Date.now() - startedAt < 3000) console.warn(`[afk] Morceau « ${current.label} » illisible, on passe au suivant.`);
+        advance(true);
+        return;
+      }
       quickFailures = Date.now() - startedAt < 5000 ? quickFailures + 1 : 0;
       if (quickFailures >= MAX_QUICK_FAILURES) {
         console.error("[afk] ffmpeg s'arrête immédiatement plusieurs fois de suite — lecture abandonnée (fichier/URL invalide ?).");
@@ -253,6 +318,86 @@ function startAfkRadioBot(modBot) {
     resource = createAudioResource(proc.stdout, { inputType: StreamType.Raw, inlineVolume: true });
     resource.volume.setVolume(state.volume);
     player.play(resource);
+  }
+
+  function advance(refreshPanel) {
+    current = queue.shift() ?? null;
+    quickFailures = 0;
+    startPlayback();
+    if (refreshPanel) ensurePanel().catch(() => {});
+  }
+
+  // Cherche une chanson : l'IA valide la demande puis chaque résultat (fail-closed : doute = refus).
+  async function findSong(query) {
+    if (BLOCKED.test(query)) return { error: "🚫 Cette demande n'est pas acceptée ici (salon tout public)." };
+    const vet = await gemini.vetSong(query);
+    if (!vet.allowed) return { error: `🚫 ${vet.reason || "Cette demande n'est pas acceptée ici (salon tout public)."}` };
+    const search = vet.search || query;
+    if (BLOCKED.test(search)) return { error: "🚫 Cette demande n'est pas acceptée ici (salon tout public)." };
+    for (const source of [searchAudius, searchDeezer]) {
+      let candidates = [];
+      try {
+        candidates = await source(search);
+      } catch (err) {
+        console.warn(`[afk] Recherche ${source.name} impossible : ${err.message}`);
+      }
+      for (const c of candidates) {
+        if (BLOCKED.test(`${c.title} ${c.artist}`)) continue;
+        const check = await gemini.vetSong(`${c.title} — ${c.artist}`);
+        if (!check.allowed) continue;
+        return { track: { ...c, id: `req/${c.provider}/${c.title}`, kind: "stream", label: `${c.title} — ${c.artist}` } };
+      }
+    }
+    return { error: "🔎 Aucune chanson tout public trouvée pour cette demande. Essaie avec « artiste + titre »." };
+  }
+
+  async function handleRequest(interaction) {
+    if (!canControl(interaction)) {
+      await interaction.reply({ content: voiceChannelId ? `🎧 Rejoins d'abord le vocal <#${voiceChannelId}> pour demander une chanson.` : "Le salon vocal n'est pas prêt.", ephemeral: true });
+      return;
+    }
+    const now = Date.now();
+    if (now - (lastRequest.get(interaction.user.id) ?? 0) < REQUEST_COOLDOWN_MS) {
+      await interaction.reply({ content: "⏳ Une demande toutes les 20 secondes, réessaie dans un instant.", ephemeral: true });
+      return;
+    }
+    if (queue.length >= MAX_QUEUE) {
+      await interaction.reply({ content: `📭 La file est pleine (${MAX_QUEUE} chansons). Attends qu'une chanson se termine.`, ephemeral: true });
+      return;
+    }
+    lastRequest.set(interaction.user.id, now);
+    await interaction.deferReply({ ephemeral: true });
+    const query = interaction.fields.getTextInputValue(INPUT_SONG).trim().slice(0, 100);
+    if (!query) {
+      await interaction.editReply("❌ Écris un nom de chanson.");
+      return;
+    }
+    let result;
+    try {
+      result = await findSong(query);
+    } catch (err) {
+      console.error("[afk] Vérification de la demande impossible :", err.message);
+      await interaction.editReply("⚠️ Impossible de vérifier la demande pour l'instant (IA indisponible). Réessaie plus tard.");
+      return;
+    }
+    if (result.error) {
+      await interaction.editReply(result.error);
+      return;
+    }
+    const track = { ...result.track, requestedBy: interaction.user.username };
+    const startsNow = !current;
+    if (startsNow) {
+      current = track;
+      quickFailures = 0;
+      startPlayback();
+    } else {
+      queue.push(track);
+    }
+    await ensurePanel().catch(() => {});
+    await interaction.editReply(
+      `🎶 **${track.label}** (${track.provider}${track.full ? "" : ", extrait 30 s"}) ` +
+        (startsNow ? "démarre !" : `ajoutée à la file (position ${queue.length}).`)
+    );
   }
 
   // --- Connexion vocale ----------------------------------------------------------
@@ -376,14 +521,23 @@ function startAfkRadioBot(modBot) {
       .setColor(0x2ecc71)
       .setTitle("😴 Salon détente")
       .setDescription(
-        (voiceChannelId ? `Rejoins <#${voiceChannelId}> puis choisis ton ambiance et/ou ta musique : les deux se mélangent.\n` : "") +
-          "Seules les personnes présentes dans le vocal peuvent changer le son. La lecture s'arrête quand le salon est vide."
+        "Choisis ton ambiance et/ou ta musique : les deux se mélangent." +
+          (gemini ? "\n🎤 **Demande une chanson par son nom** : une IA vérifie qu'elle est tout public, puis elle passe après la file." : "") +
+          "\nSeules les personnes présentes dans le vocal peuvent changer le son. La lecture s'arrête quand le salon est vide."
       )
       .addFields(
         { name: "🌿 Ambiance", value: ambiance?.label ?? "Aucune", inline: true },
         { name: "🎵 Musique", value: music?.label ?? "Aucune", inline: true },
         { name: "🔊 Volume", value: `${Math.round(state.volume * 100)} %`, inline: true }
       );
+    if (current || queue.length) {
+      embed.addFields({
+        name: "🎤 Chanson demandée",
+        value:
+          (current ? `**${current.label}**\n*${current.provider}${current.full ? "" : " · extrait 30 s"} · demandée par ${current.requestedBy ?? "?"}*` : "—") +
+          (queue.length ? `\n📜 File : ${queue.map((t, i) => `${i + 1}. ${t.label}`).join(" · ").slice(0, 600)}` : ""),
+      });
+    }
     if (!catalogue.ambiance.length && !catalogue.musique.length) {
       embed.setFooter({ text: "Aucun son disponible (radios intégrées désactivées ?)." });
     }
@@ -399,15 +553,34 @@ function startAfkRadioBot(modBot) {
         new ButtonBuilder().setCustomId(BTN_STOP).setEmoji("⏹️").setLabel("Tout arrêter").setStyle(ButtonStyle.Danger)
       )
     );
+    if (gemini) {
+      rows.push(
+        new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId(BTN_REQUEST).setEmoji("🎤").setLabel("Demander une chanson").setStyle(ButtonStyle.Success),
+          new ButtonBuilder().setCustomId(BTN_SKIP).setEmoji("⏭️").setLabel("Passer").setStyle(ButtonStyle.Secondary)
+        )
+      );
+    }
     return { embeds: [embed], components: rows };
   }
 
   async function ensurePanel() {
-    const channel = await client.channels.fetch(panelChannelId).catch((err) => {
-      console.error(`[afk] Salon du panneau (${panelChannelId}) inaccessible : ${err.message}`);
+    const targetId = panelChannelOverride || voiceChannelId;
+    if (!targetId) return;
+    const channel = await client.channels.fetch(targetId).catch((err) => {
+      console.error(`[afk] Salon du panneau (${targetId}) inaccessible : ${err.message}`);
       return null;
     });
     if (!channel?.isTextBased()) return;
+    // Panneau déplacé (ex : de l'ancien salon texte vers le chat du vocal) : on supprime l'ancien message.
+    const previousChannelId = state.panelChannelId || LEGACY_PANEL_CHANNEL_ID;
+    if (state.panelMessageId && previousChannelId !== targetId) {
+      const old = await client.channels.fetch(previousChannelId).catch(() => null);
+      const oldMsg = old?.isTextBased() ? await old.messages.fetch(state.panelMessageId).catch(() => null) : null;
+      await oldMsg?.delete().catch(() => {});
+      state.panelMessageId = null;
+    }
+    state.panelChannelId = targetId;
     const payload = buildPanel();
     if (state.panelMessageId) {
       const existing = await channel.messages.fetch(state.panelMessageId).catch(() => null);
@@ -468,7 +641,11 @@ function startAfkRadioBot(modBot) {
   client.on("interactionCreate", async (interaction) => {
     try {
       const id = interaction.customId;
-      const isPanelButton = interaction.isButton() && [BTN_VOL_DOWN, BTN_VOL_UP, BTN_SHUFFLE, BTN_STOP].includes(id);
+      if (interaction.isModalSubmit() && id === MODAL_REQUEST) {
+        await handleRequest(interaction);
+        return;
+      }
+      const isPanelButton = interaction.isButton() && [BTN_VOL_DOWN, BTN_VOL_UP, BTN_SHUFFLE, BTN_STOP, BTN_REQUEST, BTN_SKIP].includes(id);
       const isPanelMenu = interaction.isStringSelectMenu() && (id === MENU_AMBIANCE || id === MENU_MUSIC);
       if (!isPanelButton && !isPanelMenu) return;
 
@@ -485,6 +662,29 @@ function startAfkRadioBot(modBot) {
         return;
       }
       lastUse.set(interaction.user.id, now);
+
+      if (id === BTN_REQUEST) {
+        if (!gemini) {
+          await interaction.reply({ content: "Les demandes de chansons sont désactivées (clé IA absente).", ephemeral: true });
+          return;
+        }
+        const modal = new ModalBuilder()
+          .setCustomId(MODAL_REQUEST)
+          .setTitle("Demander une chanson")
+          .addComponents(
+            new ActionRowBuilder().addComponents(
+              new TextInputBuilder()
+                .setCustomId(INPUT_SONG)
+                .setLabel("Nom de la chanson (+ artiste)")
+                .setStyle(TextInputStyle.Short)
+                .setRequired(true)
+                .setMaxLength(100)
+                .setPlaceholder("Ex : Daft Punk - Instant Crush")
+            )
+          );
+        await interaction.showModal(modal);
+        return;
+      }
 
       if (isPanelMenu) {
         const layer = id === MENU_AMBIANCE ? "ambiance" : "musique";
@@ -504,7 +704,11 @@ function startAfkRadioBot(modBot) {
         state.musicId = pick(catalogue.musique);
         persist();
         startPlayback();
+      } else if (id === BTN_SKIP) {
+        if (current) advance(false);
       } else if (id === BTN_STOP) {
+        current = null;
+        queue.length = 0;
         state.ambianceId = null;
         state.musicId = null;
         persist();
