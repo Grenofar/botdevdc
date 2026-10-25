@@ -77,6 +77,8 @@ function buildPanelMessage(maxLines) {
 
 // Boutique de repos : même compte Discord (même Client) que la modération,
 // comme tickets/events/flex. Aucune commande slash : bouton + formulaire.
+const DEFAULT_STORE_FORUM_ID = "1563995075594158120";
+
 function startRepoStoreBot(modBot) {
   if (!modBot?.client) {
     console.log("[repo-store] Bot de modération indisponible — boutique de repos désactivée (même compte Discord, pas de token séparé).");
@@ -86,7 +88,9 @@ function startRepoStoreBot(modBot) {
   let ticketChannelId, storeChannelId, geminiApiKey;
   try {
     ticketChannelId = requireAny("REPO_STORE_TICKET", "REPO_STORE_TICKET_ID");
-    storeChannelId = requireAny("REPO_STORE", "REPO_STORE_ID", "REPO_STORE_CHANNEL", "REPO_STORE_CHANNEL_ID");
+    // Le repo-store est maintenant un FORUM. REPO_STORE_FORUM_ID prime ; sinon l'ID du forum par défaut.
+    // (On ignore volontairement l'ancien REPO_STORE qui pointe encore sur l'ancien salon texte.)
+    storeChannelId = envAny("REPO_STORE_FORUM_ID") || DEFAULT_STORE_FORUM_ID;
     geminiApiKey = requireAny("GEMINI_API_KEY");
   } catch (err) {
     console.error(`[repo-store] ${err.message} — boutique de repos désactivée.`);
@@ -339,13 +343,18 @@ function startRepoStoreBot(modBot) {
         { name: "Taille", value: `~${lines.toLocaleString("fr-FR")} lignes`, inline: true },
         { name: "Proposé par", value: `<@${userId}>`, inline: true }
       );
-    const message = { embeds: [embed], allowedMentions: { users: [] } };
+    // Le message d'ouverture mentionne (ping) la personne qui a posté le repo.
+    const message = {
+      content: `<@${userId}> a ajouté un repo à la boutique !`,
+      embeds: [embed],
+      allowedMentions: { users: [userId] },
+    };
 
     if (store.type === ChannelType.GuildForum || store.type === ChannelType.GuildMedia) {
       const wanted = [...ai.tags, repo.language || ""].map((t) => t.toLowerCase()).filter(Boolean);
       const matched = (store.availableTags ?? []).filter((t) => wanted.includes(t.name.toLowerCase())).slice(0, MAX_TAGS);
       const create = (tagIds) =>
-        store.threads.create({ name: repo.full_name.slice(0, 100), message, appliedTags: tagIds, reason: `Repo proposé par ${userId}` });
+        store.threads.create({ name: (repo.name || repo.full_name).slice(0, 100), message, appliedTags: tagIds, reason: `Repo proposé par ${userId}` });
 
       let thread = await create(matched.map((t) => t.id)).catch((err) => {
         console.error("[repo-store] Échec création du post dans le forum :", err);

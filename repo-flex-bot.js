@@ -296,16 +296,29 @@ function startRepoFlexBot(modBot) {
     }
   }
 
-  // Met à jour (édite) le message du Top 10 — le poste s'il n'existe pas.
-  async function refreshTop() {
+  // Met à jour le message du Top 10 — le poste s'il n'existe pas.
+  // repost=true : supprime l'ancien message et renvoie le Top 10 à jour, pour qu'il soit
+  // toujours le DERNIER message du salon (après l'annonce du flex). Appels sérialisés.
+  let topQueue = Promise.resolve();
+  function refreshTop({ repost = false } = {}) {
+    const run = () => doRefreshTop(repost);
+    const p = topQueue.then(run, run);
+    topQueue = p.catch(() => {});
+    return p;
+  }
+  async function doRefreshTop(repost) {
     const channel = await resolveChannel(topChannelId, "REPO_FLEX_CHANNEL");
     if (!channel?.isTextBased()) return null;
     const payload = buildTopMessage(entries);
     if (state.topMessageId) {
       const existing = await channel.messages.fetch(state.topMessageId).catch(() => null);
-      if (existing) {
+      if (existing && !repost) {
         await existing.edit(payload).catch(() => {});
         return channel;
+      }
+      if (existing) {
+        await existing.delete().catch((err) => console.error("[repo-flex] Suppression de l'ancien Top 10 impossible :", err.message));
+        state.topMessageId = null;
       }
     }
     const sent = await channel.send(payload).catch((err) => {
@@ -523,7 +536,7 @@ function startRepoFlexBot(modBot) {
           const xpText = xpGain > 0 ? `\n✨ +${xpGain} XP` : "";
 
           const rank = rankOf(entries, key);
-          const topChannel = await refreshTop();
+          const topChannel = await resolveChannel(topChannelId, "REPO_FLEX_CHANNEL");
 
           const rankText = rank <= TOP_SIZE ? `🏆 Classement : **#${rank}**` : `Classement : #${rank} (hors du Top ${TOP_SIZE})`;
           if (topChannel?.isTextBased()) {
@@ -540,6 +553,8 @@ function startRepoFlexBot(modBot) {
               .setFooter({ text: `Flex de ${interaction.user.username}` });
             await topChannel.send({ content: `<@${userId}> vient de flexer son repo !`, embeds: [announce], allowedMentions: { users: [] } }).catch(() => {});
           }
+          // Le Top 10 est supprimé puis renvoyé APRÈS l'annonce : il reste le dernier message du salon.
+          await refreshTop({ repost: true });
 
           await interaction.editReply(
             `✅ **${repo.full_name}** analysé : **${score}/100** (⭐ ${stars} → ${starsScore(stars)}/100 · note IA ${ai.aiScore}/100).\n` +

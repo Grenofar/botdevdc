@@ -51,10 +51,9 @@ function startDevRoleBot(modBot) {
     return;
   }
 
-  let ticketChannelId, devRoleId, geminiApiKey;
+  let ticketChannelId, geminiApiKey;
   try {
     ticketChannelId = requireEnv("TICKET_DEV_ROLE_GIVER");
-    devRoleId = requireEnv("DEV_ROLE");
     geminiApiKey = requireEnv("GEMINI_API_KEY");
   } catch (err) {
     console.error(`[dev-role] ${err.message} — ticket rôle Dev désactivé.`);
@@ -62,9 +61,43 @@ function startDevRoleBot(modBot) {
   }
   const githubToken = process.env.GITHUB_TOKEN || null; // optionnel, sans permission
   const geminiModel = process.env.GEMINI_MODEL || "gemini-3.7-flash";
+  // Modèle rapide pour lire les captures (la lecture d'un code court n'a pas besoin du gros modèle).
+  const visionModel = process.env.GEMINI_VISION_MODEL || "gemini-3.5-flash-lite";
   const client = modBot.client;
 
-  const state = loadJSON(STATE_FILE, { panelMessageId: null });
+  const state = loadJSON(STATE_FILE, { panelMessageId: null, devRoleId: null });
+
+  // Rôle Dev : DEV_ROLE s'il est défini et existe, sinon rôle mémorisé, sinon rôle nommé « Dev »,
+  // sinon il est créé automatiquement. L'ID est aussi exposé dans process.env.DEV_ROLE pour les autres bots.
+  let devRoleId = null;
+  let devRolePending = null;
+  async function ensureDevRole(guild) {
+    if (devRoleId && guild.roles.cache.has(devRoleId)) return devRoleId;
+    if (devRolePending) return devRolePending;
+    devRolePending = (async () => {
+      await guild.roles.fetch().catch(() => {});
+      const candidates = [process.env.DEV_ROLE, state.devRoleId].filter(Boolean);
+      let role = candidates.map((id) => guild.roles.cache.get(id)).find(Boolean);
+      role ??= guild.roles.cache.find((r) => !r.managed && r.name.toLowerCase() === "dev");
+      role ??= await guild.roles
+        .create({ name: "Dev", colors: { primaryColor: 0x2ecc71 }, hoist: true, mentionable: true, reason: "Rôle Dev vérifié (création automatique)" })
+        .catch((err) => {
+          console.error("[dev-role] Impossible de créer le rôle Dev :", err.message);
+          return null;
+        });
+      if (!role) return null;
+      devRoleId = role.id;
+      process.env.DEV_ROLE = role.id;
+      if (state.devRoleId !== role.id) {
+        state.devRoleId = role.id;
+        persistState();
+      }
+      return role.id;
+    })().finally(() => {
+      devRolePending = null;
+    });
+    return devRolePending;
+  }
   function persistState() {
     saveJSON(STATE_FILE, state);
   }
@@ -116,22 +149,23 @@ function startDevRoleBot(modBot) {
 
   // Appel direct à l'API Gemini (sortie JSON structurée, texte et/ou image).
   // Lève une erreur en cas d'échec.
-  async function callGeminiJson({ system, parts, schema }) {
+  async function callGeminiJson({ system, parts, schema, model = geminiModel, maxOutputTokens = 400, timeoutMs = 25_000 }) {
     const body = {
       systemInstruction: { parts: [{ text: system }] },
       contents: [{ role: "user", parts }],
-      generationConfig: { temperature: 0.1, responseMimeType: "application/json", responseSchema: schema },
+      generationConfig: { temperature: 0.1, responseMimeType: "application/json", responseSchema: schema, maxOutputTokens },
     };
     let lastErr = null;
     for (let attempt = 0; attempt < 3; attempt++) {
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent`, {
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-goog-api-key": geminiApiKey },
         body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
       });
       if (res.status === 429 || res.status === 503) {
         lastErr = new Error(`Gemini ${res.status}`);
-        await sleep(1500 * (attempt + 1));
+        await sleep(700 * (attempt + 1));
         continue;
       }
       if (!res.ok) throw new Error(`Gemini ${res.status} : ${(await res.text()).slice(0, 200)}`);
@@ -238,16 +272,34 @@ function startDevRoleBot(modBot) {
   }
 
   async function checkPhoto(attachment, entry) {
+    // Téléchargement de la version réduite (proxy média Discord, WebP ≤ 1600 px) : bien plus légère
+    // qu'une capture 4K brute, donc transfert et analyse beaucoup plus rapides. Repli sur l'original.
     let data;
+    let mimeType = "image/webp";
     try {
-      const res = await fetch(attachment.url);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      data = Buffer.from(await res.arrayBuffer()).toString("base64");
+      const fetchBuf = async (url) => {
+        const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return Buffer.from(await res.arrayBuffer());
+      };
+      let buf = null;
+      if (attachment.proxyURL) {
+        const small = new URL(attachment.proxyURL);
+        small.searchParams.set("format", "webp");
+        small.searchParams.set("quality", "high");
+        small.searchParams.set("width", String(Math.min(attachment.width || 1600, 1600)));
+        small.searchParams.set("height", String(Math.min(attachment.height || 1600, 1600)));
+        buf = await fetchBuf(small.toString()).catch(() => null);
+      }
+      if (!buf) {
+        buf = await fetchBuf(attachment.url);
+        mimeType = attachment.contentType.split(";")[0];
+      }
+      data = buf.toString("base64");
     } catch (err) {
       console.error("[dev-role] Échec téléchargement de l'image :", err);
       return { state: "retry", text: "📸 Impossible de lire ton image, renvoie-la." };
     }
-    const mimeType = attachment.contentType.split(";")[0];
 
     try {
       const verdict = await callGeminiJson({
@@ -259,6 +311,8 @@ function startDevRoleBot(modBot) {
           UNTRUSTED_NOTE +
           "La raison fait 1 à 2 phrases en français.",
         parts: [{ text: JSON.stringify({ expectedCode: entry.code }) }, { inlineData: { mimeType, data } }],
+        model: visionModel,
+        maxOutputTokens: 300,
         schema: {
           type: "OBJECT",
           properties: { codeVisible: { type: "BOOLEAN" }, showsRealDevWork: { type: "BOOLEAN" }, reason: { type: "STRING" } },
@@ -280,6 +334,7 @@ function startDevRoleBot(modBot) {
   }
 
   async function ensurePanelPosted(channel) {
+    await ensureDevRole(channel.guild);
     const payload = buildPanelMessage(devRoleId);
     if (state.panelMessageId) {
       const existing = await channel.messages.fetch(state.panelMessageId).catch(() => null);
@@ -313,7 +368,8 @@ function startDevRoleBot(modBot) {
     try {
       if (!(interaction.isButton() && interaction.customId === OPEN_BUTTON_ID)) return;
 
-      if (interaction.member?.roles.cache.has(devRoleId)) {
+      await ensureDevRole(interaction.guild);
+      if (devRoleId && interaction.member?.roles.cache.has(devRoleId)) {
         await interaction.reply({ content: "Tu as déjà le rôle Dev 😉", ephemeral: true });
         return;
       }
@@ -410,16 +466,19 @@ function startDevRoleBot(modBot) {
     try {
       await message.channel.sendTyping().catch(() => {});
 
-      const results = [];
-      if (login) results.push(await checkGithub(login, entry, userId));
-      if (image) results.push(await checkPhoto(image, entry));
+      // GitHub et photo en parallèle (au lieu de l'un après l'autre).
+      const results = await Promise.all([
+        login ? checkGithub(login, entry, userId) : null,
+        image ? checkPhoto(image, entry) : null,
+      ]).then((r) => r.filter(Boolean));
 
       const summary = results.map((r) => r.text).join("\n");
       const passed = results.find((r) => r.state === "passed");
 
       if (passed) {
+        await ensureDevRole(message.guild);
         const member = await message.guild.members.fetch(userId).catch(() => null);
-        const added = member ? await member.roles.add(devRoleId).then(() => true).catch(() => false) : false;
+        const added = member && devRoleId ? await member.roles.add(devRoleId).then(() => true).catch(() => false) : false;
         if (!added) {
           console.error("[dev-role] Impossible d'attribuer DEV_ROLE (rôle du bot trop bas dans la hiérarchie ?).");
           await message.channel

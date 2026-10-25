@@ -12,6 +12,8 @@ const { requireEnv } = require("./env");
 const { loadJSON, saveJSON } = require("./store");
 
 const VERIFY_BUTTON_ID = "welcome_verify";
+const QUIZ_DEV_ID = "welcome_q_dev";
+const QUIZ_NODEV_ID = "welcome_q_nodev";
 const RULES_TITLE = "📜 Règlement du serveur";
 const BRAND_COLOR = 0x5865f2;
 const ANNOUNCED_FILE = "welcome-announced.json";
@@ -76,6 +78,13 @@ function startWelcomeBot() {
             "En cas de vague d'arrivées suspecte, le serveur se verrouille temporairement " +
             "(vérification renforcée, invitations et messages privés coupés) et les comptes les " +
             "plus suspects sont sanctionnés automatiquement.",
+        },
+        {
+          name: "🧑‍💻 Questionnaire d'arrivée",
+          value:
+            "Après avoir accepté les règles, une question rapide te sera posée : *es-tu développeur ?* " +
+            "Les devs sont guidés vers un ticket automatisé pour obtenir le rôle **Dev** vérifié, " +
+            "puis choisissent leurs langages de programmation.",
         }
       )
       .setFooter({ text: `${guild.name} · Règlement officiel`, iconURL })
@@ -96,7 +105,13 @@ function startWelcomeBot() {
   async function ensureRulesPosted(channel) {
     if (welcomeState.rulesMessageId) {
       const existing = await channel.messages.fetch(welcomeState.rulesMessageId).catch(() => null);
-      if (existing) return;
+      if (existing) {
+        // Met à jour le message existant (nouveau texte + bouton) sans en reposter un.
+        await existing.edit(buildRulesMessage(channel.guild)).catch((err) => {
+          console.error("[bienvenue] Mise à jour des règles impossible :", err);
+        });
+        return;
+      }
     }
     const sent = await channel.send(buildRulesMessage(channel.guild)).catch((err) => {
       console.error("[bienvenue] Impossible de poster les règles automatiquement :", err);
@@ -156,30 +171,68 @@ function startWelcomeBot() {
     });
   });
 
+  const mention = (id, fallback) => (id ? `<#${id}>` : fallback);
+
+  async function grantMember(interaction) {
+    if (!interaction.member.roles.cache.has(verifiedRoleId)) {
+      await interaction.member.roles.add(verifiedRoleId);
+    }
+  }
+
   client.on("interactionCreate", async (interaction) => {
-    if (!interaction.isButton() || interaction.customId !== VERIFY_BUTTON_ID) return;
+    if (!interaction.isButton()) return;
+    const id = interaction.customId;
+    if (id !== VERIFY_BUTTON_ID && id !== QUIZ_DEV_ID && id !== QUIZ_NODEV_ID) return;
 
     try {
-      if (interaction.member.roles.cache.has(verifiedRoleId)) {
-        await interaction.reply({ content: "Tu as déjà le rôle Membre.", ephemeral: true });
+      // Étape 1 : règles acceptées -> questionnaire (éphémère)
+      if (id === VERIFY_BUTTON_ID) {
+        const row = new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId(QUIZ_DEV_ID).setLabel("Oui, je suis dev").setEmoji("🧑‍💻").setStyle(ButtonStyle.Primary),
+          new ButtonBuilder().setCustomId(QUIZ_NODEV_ID).setLabel("Non, pas dev").setEmoji("🙂").setStyle(ButtonStyle.Secondary)
+        );
+        const already = interaction.member.roles.cache.has(verifiedRoleId);
+        await interaction.reply({
+          content:
+            (already ? "Tu as déjà le rôle Membre. " : "✅ Règles acceptées ! ") +
+            "**Dernière question : es-tu développeur ?**\n" +
+            "Les devs peuvent obtenir le rôle **Dev** vérifié et choisir leurs langages.",
+          components: [row],
+          ephemeral: true,
+        });
         return;
       }
 
-      await interaction.member.roles.add(verifiedRoleId);
+      // Étape 2 : réponse -> rôle Membre + suite selon le profil
+      await grantMember(interaction);
+      const chatChannel = mention(process.env.CHANNEL_ID, "#salon-avec-bot");
 
-      const chatChannelId = process.env.CHANNEL_ID;
-      const chatChannelMention = chatChannelId ? `<#${chatChannelId}>` : "#salon-avec-bot";
-      await interaction.reply({
+      if (id === QUIZ_DEV_ID) {
+        const ticket = mention(process.env.TICKET_DEV_ROLE_GIVER, "le salon du ticket Dev");
+        const langs = mention(process.env.CHOIX_LANGUE_STAFF, "le salon des langages");
+        await interaction.update({
+          content:
+            "✅ Rôle Membre attribué, bienvenue ! 🧑‍💻\n\n" +
+            "**Pour obtenir le rôle Dev vérifié :**\n" +
+            `1️⃣ Va dans ${ticket} et clique sur le bouton : un **ticket automatisé** s'ouvre (preuve GitHub ou capture d'écran, vérifiée par une IA, sans le staff).\n` +
+            `2️⃣ Choisis tes **langages de programmation** dans ${langs}.\n\n` +
+            `Tu peux aussi essayer notre bot IA dans ${chatChannel}.`,
+          components: [],
+        });
+        return;
+      }
+
+      await interaction.update({
         content:
-          `✅ Rôle Membre attribué, bienvenue sur le serveur !\n` +
-          `Tu peux essayer notre bot IA dans ${chatChannelMention}.`,
-        ephemeral: true,
+          "✅ Rôle Membre attribué, bienvenue sur le serveur !\n" +
+          `Tu peux essayer notre bot IA dans ${chatChannel}. Si tu codes un jour, tu pourras toujours demander le rôle Dev depuis ${mention(process.env.TICKET_DEV_ROLE_GIVER, "le salon du ticket Dev")}.`,
+        components: [],
       });
     } catch (err) {
       console.error("[bienvenue] Erreur lors de la vérification :", err);
-      await interaction
-        .reply({ content: "Une erreur est survenue, réessaie ou contacte le staff.", ephemeral: true })
-        .catch(() => {});
+      const payload = { content: "Une erreur est survenue, réessaie ou contacte le staff.", ephemeral: true };
+      if (interaction.deferred || interaction.replied) await interaction.followUp(payload).catch(() => {});
+      else await interaction.reply(payload).catch(() => {});
     }
   });
 

@@ -96,7 +96,9 @@ function levelFromXp(totalXp) {
 // --- Contexte runtime (rempli au démarrage) ----------------------------------
 let ctx = null; // { client, guild, devRoleId, announceChannelId }
 
-const isDev = (member) => Boolean(ctx?.devRoleId) && member.roles.cache.has(ctx.devRoleId);
+// Lecture tardive : le rôle Dev peut être créé automatiquement par dev-role-bot après le démarrage.
+const currentDevRoleId = () => process.env.DEV_ROLE || ctx?.devRoleId || null;
+const isDev = (member) => Boolean(currentDevRoleId()) && member.roles.cache.has(currentDevRoleId());
 
 // --- Rôles de niveau ----------------------------------------------------------
 const roleCreations = new Map(); // évite de créer 2 fois le même rôle en parallèle
@@ -273,8 +275,8 @@ function progressBar(into, needed, size = 12) {
 }
 
 function buildInfoEmbed(guild) {
-  const devLine = ctx?.devRoleId
-    ? `Si tu as le rôle <@&${ctx.devRoleId}>, tu gagnes **×${DEV_MULTIPLIER} d'XP** sur tout (messages, vocal, repos) et tu montes donc 2× plus vite.`
+  const devLine = currentDevRoleId()
+    ? `Si tu as le rôle <@&${currentDevRoleId()}>, tu gagnes **×${DEV_MULTIPLIER} d'XP** sur tout (messages, vocal, repos) et tu montes donc 2× plus vite.`
     : "Un bonus ×2 existe pour le rôle dev (non configuré pour l'instant).";
   return new EmbedBuilder()
     .setColor(0x5865f2)
@@ -388,7 +390,7 @@ function startLevelsBot(modBot) {
   const devRoleId = process.env.DEV_ROLE || null;
   const verifiedRoleId = process.env.WELCOME_VERIFIED_ROLE_ID || null;
   if (!verifiedRoleId) console.log("[niveaux] WELCOME_VERIFIED_ROLE_ID absent — Niveau 0 donné à tout le monde dès l'arrivée.");
-  if (!devRoleId) console.log("[niveaux] DEV_ROLE absent — pas de bonus ×2 pour les devs.");
+  if (!devRoleId) console.log("[niveaux] DEV_ROLE absent — le rôle Dev sera créé par le ticket Dev, le bonus ×2 s'activera ensuite.");
 
   loadState();
 
