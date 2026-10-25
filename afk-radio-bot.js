@@ -10,7 +10,8 @@
 // AFK_MUSIC_CHANNEL_ID : seules les personnes présentes dans le vocal (ou le staff) peuvent changer.
 // Quand le vocal est vide, la lecture s'arrête toute seule (économise le CPU), et reprend à l'arrivée de quelqu'un.
 //
-// Sources audio (à toi de les fournir, libres de droits !) :
+// Sources audio : des RADIOS EN LIGNE sont intégrées au code (BUILTIN_STREAMS) -> rien à ajouter.
+// En option, tu peux AUSSI ajouter tes propres sons :
 //   audio/ambiance/*.mp3|ogg|wav|m4a|opus|flac
 //   audio/musique/*.mp3|ogg|wav|m4a|opus|flac
 //   audio/streams.json (optionnel) : [{ "label": "Ma radio", "url": "https://...", "category": "musique" }]
@@ -50,6 +51,24 @@ const BTN_VOL_UP = "afk_vol_up";
 const BTN_SHUFFLE = "afk_shuffle";
 const BTN_STOP = "afk_stop";
 
+// Radios en ligne intégrées (SomaFM : stations gratuites, sans pub, sans compte ni clé d'API).
+// Aucun fichier à ajouter : ffmpeg lit directement ces URLs. Surchargeable avec AFK_BUILTIN_STREAMS=off.
+// Chaque entrée a une URL de secours (serveur alternatif) utilisée si la première échoue.
+const somaUrl = (slug) => [`https://ice1.somafm.com/${slug}`, `https://ice2.somafm.com/${slug}`];
+const BUILTIN_STREAMS = [
+  { label: "Groove Salad (chill / downtempo)", category: "musique", urls: somaUrl("groovesalad-128-mp3") },
+  { label: "cliqhop (lofi / glitch chill)", category: "musique", urls: somaUrl("cliqhop-256-mp3") },
+  { label: "Fluid (hip-hop instrumental)", category: "musique", urls: somaUrl("fluid-128-mp3") },
+  { label: "Lush (voix douces)", category: "musique", urls: somaUrl("lush-128-mp3") },
+  { label: "Illinois Street Lounge (lounge)", category: "musique", urls: somaUrl("illstreet-128-mp3") },
+  { label: "Secret Agent (spy lounge)", category: "musique", urls: somaUrl("secretagent-128-mp3") },
+  { label: "Sonic Universe (jazz)", category: "musique", urls: somaUrl("sonicuniverse-192-mp3") },
+  { label: "Indie Pop Rocks", category: "musique", urls: somaUrl("indiepop-128-mp3") },
+  { label: "Drone Zone (ambiant calme)", category: "ambiance", urls: somaUrl("dronezone-128-mp3") },
+  { label: "Space Station (ambiant spatial)", category: "ambiance", urls: somaUrl("spacestation-128-mp3") },
+  { label: "The Dark Zone (ambiant sombre)", category: "ambiance", urls: ["https://ice.somafm.com/darkzone"] },
+];
+
 const norm = (s) =>
   String(s)
     .normalize("NFD")
@@ -87,6 +106,11 @@ function scanCatalogue(audioDir) {
     }
     catalogue[layer] = files.map((f) => ({ id: `${layer}/${f}`, label: prettify(f), source: path.join(dir, f), kind: "file" }));
   }
+  if (!/^(off|0|false|non)$/i.test(process.env.AFK_BUILTIN_STREAMS || "")) {
+    for (const s of BUILTIN_STREAMS) {
+      catalogue[s.category].push({ id: `radio/${s.label}`, label: s.label, source: s.urls[0], alt: s.urls.slice(1), kind: "stream" });
+    }
+  }
   try {
     const list = JSON.parse(fs.readFileSync(path.join(audioDir, "streams.json"), "utf8"));
     for (const s of Array.isArray(list) ? list : []) {
@@ -106,17 +130,18 @@ function scanCatalogue(audioDir) {
   return catalogue;
 }
 
-function inputArgs(track) {
+function inputArgs(track, attempt = 0) {
+  const url = attempt > 0 && track.alt?.length ? track.alt[(attempt - 1) % track.alt.length] : track.source;
   return track.kind === "stream"
-    ? ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5", "-i", track.source]
+    ? ["-user_agent", "Mozilla/5.0 (DiscordBot radio)", "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5", "-i", url]
     : ["-stream_loop", "-1", "-i", track.source]; // les fichiers tournent en boucle
 }
 
 // Lance ffmpeg : 1 source seule, ou 2 sources mélangées (ambiance en retrait sous la musique).
-function spawnAudio(ambiance, music) {
+function spawnAudio(ambiance, music, attempt = 0) {
   const tracks = [ambiance, music].filter(Boolean);
   const args = ["-hide_banner", "-loglevel", "error"];
-  for (const t of tracks) args.push(...inputArgs(t));
+  for (const t of tracks) args.push(...inputArgs(t, attempt));
   if (tracks.length === 2) {
     args.push(
       "-filter_complex",
@@ -209,7 +234,7 @@ function startAfkRadioBot(modBot) {
       return;
     }
 
-    const proc = spawnAudio(ambiance, music);
+    const proc = spawnAudio(ambiance, music, quickFailures); // après un échec rapide : serveur alternatif
     startedAt = Date.now();
     proc.stderr.on("data", (d) => console.error("[afk] ffmpeg :", String(d).trim().slice(0, 300)));
     proc.on("error", (err) => console.error(`[afk] Impossible de lancer ffmpeg : ${err.message}`));
@@ -360,7 +385,7 @@ function startAfkRadioBot(modBot) {
         { name: "🔊 Volume", value: `${Math.round(state.volume * 100)} %`, inline: true }
       );
     if (!catalogue.ambiance.length && !catalogue.musique.length) {
-      embed.setFooter({ text: "Aucun son trouvé : ajoute des fichiers dans audio/ambiance et audio/musique." });
+      embed.setFooter({ text: "Aucun son disponible (radios intégrées désactivées ?)." });
     }
 
     const rows = [];
@@ -411,7 +436,10 @@ function startAfkRadioBot(modBot) {
     // Sélection sauvegardée introuvable (fichier supprimé…) : on l'oublie ; par défaut, 1re ambiance.
     if (!findTrack("ambiance", state.ambianceId)) state.ambianceId = null;
     if (!findTrack("musique", state.musicId)) state.musicId = null;
-    if (!state.ambianceId && !state.musicId && catalogue.ambiance.length) state.ambianceId = catalogue.ambiance[0].id;
+    if (!state.ambianceId && !state.musicId) {
+      if (catalogue.musique.length) state.musicId = catalogue.musique[0].id;
+      else if (catalogue.ambiance.length) state.ambianceId = catalogue.ambiance[0].id;
+    }
     persist();
 
     await connect();
