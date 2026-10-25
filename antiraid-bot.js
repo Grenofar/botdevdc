@@ -166,7 +166,7 @@ function startAntiRaidBot(modBot) {
     console.error(`[antiraid] ${err.message} — bot anti-raid désactivé.`);
     return;
   }
-  const geminiModel = process.env.GEMINI_MODEL || "gemini-3.7-flash";
+  const geminiModel = process.env.GEMINI_MODEL || "gemini-3.6-flash";
   const gemini = new GeminiClient(geminiApiKey, geminiModel);
 
   // Optionnel — catégorie existante où poser les 2 salons stats, au lieu

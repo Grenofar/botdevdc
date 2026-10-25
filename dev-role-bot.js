@@ -61,7 +61,7 @@ function startDevRoleBot(modBot) {
     return;
   }
   const githubToken = process.env.GITHUB_TOKEN || null; // optionnel, sans permission
-  const geminiModel = process.env.GEMINI_MODEL || "gemini-3.7-flash";
+  const geminiModel = process.env.GEMINI_MODEL || "gemini-3.6-flash";
   // Modèle rapide pour lire les captures (la lecture d'un code court n'a pas besoin du gros modèle).
   const visionModel = process.env.GEMINI_VISION_MODEL || "gemini-3.5-flash-lite";
   const client = modBot.client;

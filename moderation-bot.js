@@ -187,7 +187,7 @@ function startModerationBot() {
   // 100% IA, aucun équivalent par règles) reste inactive — seul l'anti-
   // scam/phishing par règles ci-dessus continue de tourner.
   const geminiApiKey = process.env.GEMINI_API_KEY || null;
-  const geminiModel = process.env.GEMINI_MODEL || "gemini-3.7-flash";
+  const geminiModel = process.env.GEMINI_MODEL || "gemini-3.6-flash";
   const gemini = geminiApiKey ? new GeminiClient(geminiApiKey, geminiModel) : null;
   if (!gemini) {
     console.warn(
