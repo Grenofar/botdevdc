@@ -9,6 +9,8 @@ const {
   ModalBuilder,
   TextInputBuilder,
   TextInputStyle,
+  StringSelectMenuBuilder,
+  StringSelectMenuOptionBuilder,
 } = require("discord.js");
 const { requireAny, envAny } = require("./env-alias");
 const { loadJSON, saveJSON } = require("./store");
@@ -20,6 +22,10 @@ const USAGE_FILE = "repostore-usage.json";
 const OPEN_BUTTON_ID = "repostore_open";
 const MODAL_ID = "repostore_modal";
 const INPUT_URL_ID = "repostore_input_url";
+const BROWSE_BUTTON_ID = "repostore_browse";
+const BROWSE_MENU_ID = "repostore_pick";
+const BROWSE_PAGE_PREFIX = "repostore_page:";
+const BROWSE_INFO_ID = "repostore_info";
 
 const DEFAULT_MAX_LINES = 5000;
 const BYTES_PER_LINE = 40; // estimation moyenne : GitHub ne donne que des octets par langage
@@ -59,10 +65,12 @@ function buildPanelMessage(maxLines) {
         "• Repo GitHub **public**, pas un fork, avec un vrai projet utile.\n" +
         `• Projet compact : au-delà d'environ **${maxLines.toLocaleString("fr-FR")} lignes de code**, c'est refusé.\n` +
         "• Les repos spam, vides, suspects ou inappropriés sont refusés.\n" +
-        `• ${DAILY_LIMIT} demandes par jour maximum. **Les liens sont analysés par une IA.**`
+        `• ${DAILY_LIMIT} demandes par jour maximum. **Les liens sont analysés par une IA.**\n\n` +
+        "🔎 Clique sur **Parcourir** pour voir et ouvrir les repos déjà publiés par la commu."
     );
   const row = new ActionRowBuilder().addComponents(
-    new ButtonBuilder().setCustomId(OPEN_BUTTON_ID).setLabel("Ajouter un repo").setEmoji("➕").setStyle(ButtonStyle.Success)
+    new ButtonBuilder().setCustomId(OPEN_BUTTON_ID).setLabel("Ajouter un repo").setEmoji("➕").setStyle(ButtonStyle.Success),
+    new ButtonBuilder().setCustomId(BROWSE_BUTTON_ID).setLabel("Parcourir").setEmoji("🔎").setStyle(ButtonStyle.Primary)
   );
   return { embeds: [embed], components: [row] };
 }
@@ -111,6 +119,78 @@ function startRepoStoreBot(modBot) {
   }
 
   const submitting = new Set();
+
+  // --- Parcourir les repos de la boutique (menu déroulant, visible par la personne seule) ---
+  const PAGE_SIZE = 25; // limite Discord d'un menu
+
+  const sortedEntries = () => [...entries].sort((a, b) => b.postedAt - a.postedAt);
+
+  function entryEmbed(e) {
+    return new EmbedBuilder()
+      .setColor(0x2ecc71)
+      .setTitle(e.repo)
+      .setURL(e.url)
+      .setDescription(`${e.summary}\n\n🔗 ${e.url}`)
+      .addFields(
+        { name: "Langage", value: e.language || "—", inline: true },
+        { name: "Étoiles", value: typeof e.stars === "number" ? `⭐ ${e.stars.toLocaleString("fr-FR")}` : "—", inline: true },
+        { name: "Taille", value: typeof e.lines === "number" ? `~${e.lines.toLocaleString("fr-FR")} lignes` : "—", inline: true },
+        { name: "Proposé par", value: `<@${e.userId}>`, inline: true },
+        { name: "Ajouté le", value: `<t:${Math.floor(e.postedAt / 1000)}:D>`, inline: true }
+      );
+  }
+
+  function buildBrowseView(page = 0, selectedKey = null) {
+    const all = sortedEntries();
+    const pages = Math.max(1, Math.ceil(all.length / PAGE_SIZE));
+    const p = Math.min(Math.max(0, page), pages - 1);
+    const slice = all.slice(p * PAGE_SIZE, (p + 1) * PAGE_SIZE);
+    const selected = selectedKey ? all.find((e) => e.key === selectedKey) : null;
+
+    const embed =
+      selected
+        ? entryEmbed(selected)
+        : new EmbedBuilder()
+            .setColor(0x2ecc71)
+            .setTitle("🔎 Repos de la boutique")
+            .setDescription(
+              `**${all.length}** repo${all.length > 1 ? "s" : ""} publié${all.length > 1 ? "s" : ""} par la commu, du plus récent au plus ancien.\n` +
+                "Choisis-en un dans le menu pour voir sa fiche."
+            );
+
+    const menu = new StringSelectMenuBuilder()
+      .setCustomId(`${BROWSE_MENU_ID}:${p}`)
+      .setPlaceholder(pages > 1 ? `Choisis un repo (page ${p + 1}/${pages})` : "Choisis un repo…")
+      .addOptions(
+        slice.map((e) => {
+          const opt = new StringSelectMenuOptionBuilder()
+            .setLabel(e.repo.slice(0, 100))
+            .setValue(e.key)
+            .setDefault(e.key === selectedKey);
+          const desc = `${e.language ? `${e.language} • ` : ""}${e.summary || ""}`.replace(/\s+/g, " ").trim().slice(0, 100);
+          if (desc) opt.setDescription(desc);
+          return opt;
+        })
+      );
+    const rows = [new ActionRowBuilder().addComponents(menu)];
+
+    if (pages > 1) {
+      rows.push(
+        new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId(`${BROWSE_PAGE_PREFIX}${p - 1}`).setLabel("Précédent").setEmoji("⬅️").setStyle(ButtonStyle.Secondary).setDisabled(p === 0),
+          new ButtonBuilder().setCustomId(BROWSE_INFO_ID).setLabel(`Page ${p + 1}/${pages}`).setStyle(ButtonStyle.Secondary).setDisabled(true),
+          new ButtonBuilder().setCustomId(`${BROWSE_PAGE_PREFIX}${p + 1}`).setLabel("Suivant").setEmoji("➡️").setStyle(ButtonStyle.Secondary).setDisabled(p >= pages - 1)
+        )
+      );
+    }
+
+    if (selected) {
+      const links = [new ButtonBuilder().setLabel("Voir sur GitHub").setStyle(ButtonStyle.Link).setURL(selected.url)];
+      if (selected.messageUrl) links.push(new ButtonBuilder().setLabel("Voir le post").setStyle(ButtonStyle.Link).setURL(selected.messageUrl));
+      rows.push(new ActionRowBuilder().addComponents(...links));
+    }
+    return { embeds: [embed], components: rows };
+  }
 
   async function githubGet(path, { raw = false } = {}) {
     const headers = {
@@ -299,6 +379,25 @@ function startRepoStoreBot(modBot) {
 
   client.on("interactionCreate", async (interaction) => {
     try {
+      // --- Parcourir les repos ---
+      if (interaction.isButton() && interaction.customId === BROWSE_BUTTON_ID) {
+        if (entries.length === 0) {
+          await interaction.reply({ content: "📭 La boutique est vide pour l'instant : sois le premier à ajouter un repo !", ephemeral: true });
+          return;
+        }
+        await interaction.reply({ ...buildBrowseView(0), ephemeral: true });
+        return;
+      }
+      if (interaction.isButton() && interaction.customId.startsWith(BROWSE_PAGE_PREFIX)) {
+        await interaction.update(buildBrowseView(Number(interaction.customId.slice(BROWSE_PAGE_PREFIX.length)) || 0));
+        return;
+      }
+      if (interaction.isStringSelectMenu() && interaction.customId.startsWith(BROWSE_MENU_ID)) {
+        const page = Number(interaction.customId.split(":")[1]) || 0;
+        await interaction.update(buildBrowseView(page, interaction.values[0]));
+        return;
+      }
+
       if (interaction.isButton() && interaction.customId === OPEN_BUTTON_ID) {
         if (recentUsage(interaction.user.id).length >= DAILY_LIMIT) {
           await interaction.reply({ content: `⏳ Tu as déjà fait ${DAILY_LIMIT} demandes aujourd'hui, réessaie demain.`, ephemeral: true });
@@ -435,6 +534,10 @@ function startRepoStoreBot(modBot) {
             userId,
             threadId: posted.threadId,
             summary: ai.summary,
+            language: repo.language || null,
+            stars: repo.stargazers_count,
+            lines,
+            messageUrl: posted.url,
             postedAt: Date.now(),
           });
           persistEntries();
