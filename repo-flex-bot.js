@@ -12,6 +12,7 @@ const {
 } = require("discord.js");
 const { requireEnv } = require("./env");
 const { loadJSON, saveJSON } = require("./store");
+const { generateWithFallback, modelChain } = require("./gemini-models");
 const levels = require("./levels-bot");
 
 const STATE_FILE = "repoflex-state.json";
@@ -240,22 +241,15 @@ function startRepoFlexBot(modBot) {
       },
     };
 
-    let lastErr = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-goog-api-key": geminiApiKey },
-        body: JSON.stringify(body),
+    {
+      const { data } = await generateWithFallback({
+        apiKey: geminiApiKey,
+        body,
+        models: modelChain(geminiModel),
+        timeoutMs: 30_000,
+        tag: "repo-flex",
       });
-      if (res.status === 429 || res.status === 503) {
-        lastErr = new Error(`Gemini ${res.status}`);
-        await sleep(1500 * (attempt + 1));
-        continue;
-      }
-      if (!res.ok) throw new Error(`Gemini ${res.status} : ${(await res.text()).slice(0, 200)}`);
-      const data = await res.json();
-      const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-      if (!text) throw new Error("Réponse Gemini vide");
+      const text = data.candidates[0].content.parts[0].text;
       const parsed = JSON.parse(text);
       return {
         aiScore: Math.max(0, Math.min(100, Math.round(Number(parsed.qualityScore) || 0))),
@@ -264,7 +258,6 @@ function startRepoFlexBot(modBot) {
         flagReason: String(parsed.flagReason || "").slice(0, 200),
       };
     }
-    throw lastErr ?? new Error("Gemini indisponible");
   }
 
   async function resolveChannel(id, envName) {

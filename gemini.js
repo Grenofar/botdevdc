@@ -1,6 +1,6 @@
 "use strict";
 
-const API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
+const { generateWithFallback, modelChain } = require("./gemini-models");
 
 const MODERATION_SYSTEM_PROMPT =
   "Tu es un modérateur automatique de contenu pour un serveur Discord. " +
@@ -68,44 +68,21 @@ class GeminiClient {
     this.model = model;
   }
 
+  // Appel avec bascule automatique : si le modèle de ce bot n'a plus de quota (429), est surchargé,
+  // introuvable ou trop lent, on essaie les autres modèles gratuits (voir gemini-models.js).
   async _generateContent(body) {
-    const url = `${API_BASE}/${this.model}:generateContent?key=${encodeURIComponent(
-      this.apiKey
-    )}`;
-
-    const maxAttempts = 2;
-    let resp;
-    let lastErrorText = "";
-
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 15_000);
-
-      try {
-        resp = await fetch(url, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body),
-          signal: controller.signal,
-        });
-      } finally {
-        clearTimeout(timeout);
-      }
-
-      if (resp.ok) break;
-
-      // 503 = modèle surchargé, 429 = rate limit : souvent temporaire, on retente.
-      const retryable = resp.status === 503 || resp.status === 429;
-      lastErrorText = await resp.text().catch(() => "");
-
-      if (!retryable || attempt === maxAttempts) {
-        throw new GeminiError(`Gemini API error ${resp.status}: ${lastErrorText}`);
-      }
-
-      await new Promise((r) => setTimeout(r, 500));
+    try {
+      const { data } = await generateWithFallback({
+        apiKey: this.apiKey,
+        body,
+        models: modelChain(this.model),
+        timeoutMs: 15_000,
+        tag: "gemini",
+      });
+      return data;
+    } catch (err) {
+      throw new GeminiError(`Gemini API error: ${err.message}`);
     }
-
-    return resp.json();
   }
 
   /**

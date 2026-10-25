@@ -14,6 +14,7 @@ const {
 } = require("discord.js");
 const { requireAny, envAny } = require("./env-alias");
 const { loadJSON, saveJSON } = require("./store");
+const { generateWithFallback, modelChain } = require("./gemini-models");
 
 const STATE_FILE = "repostore-state.json";
 const ENTRIES_FILE = "repostore-entries.json";
@@ -273,22 +274,15 @@ function startRepoStoreBot(modBot) {
       },
     };
 
-    let lastErr = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-goog-api-key": geminiApiKey },
-        body: JSON.stringify(body),
+    {
+      const { data } = await generateWithFallback({
+        apiKey: geminiApiKey,
+        body,
+        models: modelChain(geminiModel),
+        timeoutMs: 30_000,
+        tag: "repo-store",
       });
-      if (res.status === 429 || res.status === 503) {
-        lastErr = new Error(`Gemini ${res.status}`);
-        await sleep(1500 * (attempt + 1));
-        continue;
-      }
-      if (!res.ok) throw new Error(`Gemini ${res.status} : ${(await res.text()).slice(0, 200)}`);
-      const data = await res.json();
-      const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-      if (!text) throw new Error("Réponse Gemini vide");
+      const text = data.candidates[0].content.parts[0].text;
       const parsed = JSON.parse(text);
       return {
         acceptable: Boolean(parsed.acceptable),
@@ -297,7 +291,6 @@ function startRepoStoreBot(modBot) {
         tags: Array.isArray(parsed.tags) ? parsed.tags.map((t) => String(t).slice(0, 30)).slice(0, 3) : [],
       };
     }
-    throw lastErr ?? new Error("Gemini indisponible");
   }
 
   async function resolveChannel(id, envName) {

@@ -3,6 +3,7 @@
 const crypto = require("crypto");
 const { ChannelType, ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder } = require("discord.js");
 const { requireEnv } = require("./env");
+const { generateWithFallback, modelChain } = require("./gemini-models");
 const { loadJSON, saveJSON } = require("./store");
 
 const STATE_FILE = "devrole-state.json";
@@ -155,26 +156,14 @@ function startDevRoleBot(modBot) {
       contents: [{ role: "user", parts }],
       generationConfig: { temperature: 0.1, responseMimeType: "application/json", responseSchema: schema, maxOutputTokens },
     };
-    let lastErr = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-goog-api-key": geminiApiKey },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      if (res.status === 429 || res.status === 503) {
-        lastErr = new Error(`Gemini ${res.status}`);
-        await sleep(700 * (attempt + 1));
-        continue;
-      }
-      if (!res.ok) throw new Error(`Gemini ${res.status} : ${(await res.text()).slice(0, 200)}`);
-      const data = await res.json();
-      const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-      if (!text) throw new Error("Réponse Gemini vide");
-      return JSON.parse(text);
-    }
-    throw lastErr ?? new Error("Gemini indisponible");
+    const { data } = await generateWithFallback({
+      apiKey: geminiApiKey,
+      body,
+      models: modelChain(model),
+      timeoutMs,
+      tag: "dev-role",
+    });
+    return JSON.parse(data.candidates[0].content.parts[0].text);
   }
 
   const UNTRUSTED_NOTE =
