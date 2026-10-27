@@ -60,6 +60,19 @@ function startWelcomeBot() {
     saveJSON(STATE_FILE, welcomeState);
   }
 
+  // Choix faits dans les menus mais pas encore validés : les menus ne donnent AUCUN rôle,
+  // ils mémorisent juste le choix. Tout est appliqué au clic sur « J'accepte les règles ».
+  // userId -> { profile?: "dev"|"nodev", notifs?: string[] }  (en mémoire : perdu au redémarrage, sans gravité)
+  const pendingChoices = new Map();
+  function getPending(userId) {
+    let p = pendingChoices.get(userId);
+    if (!p) {
+      p = {};
+      pendingChoices.set(userId, p);
+    }
+    return p;
+  }
+
   function buildRulesMessage(guild) {
     const iconURL = guild.iconURL({ size: 256 }) ?? undefined;
 
@@ -102,7 +115,23 @@ function startWelcomeBot() {
           name: "🔔 Notifications (facultatif)",
           value:
             "Choisis dans le second menu ce que tu veux recevoir : **Annonces**, **Giveaways** et/ou **Bugs**. " +
-            "Chaque type a son propre rôle : tu ne seras ping que pour ce qui t'intéresse, et tu peux changer quand tu veux.",
+            "Chaque type a son propre rôle : tu ne seras ping que pour ce qui t'intéresse.",
+        },
+        {
+          name: "✅ Validation",
+          value:
+            "Les menus **n'attribuent rien** par eux-mêmes : ils enregistrent seulement ton choix. " +
+            "Tes rôles (Membre, profil, notifications) te sont donnés **uniquement quand tu cliques sur « J'accepte les règles »**.",
+        },
+        {
+          name: "⚠️ Avertissement — décharge de responsabilité",
+          value:
+            "En acceptant, tu reconnais que le serveur et son staff **déclinent toute responsabilité** pour :\n" +
+            "• tout problème avec les autres membres : **token grab**, vol de compte, arnaque, phishing, malware, fichiers ou liens piégés, harcèlement, etc. ;\n" +
+            "• toute **fuite ou perte de données**, quelle qu'en soit l'origine ;\n" +
+            "• tout dommage résultant de l'utilisation d'un code, d'un fichier ou d'un lien partagé par un membre.\n\n" +
+            "🔒 **N'envoie jamais d'informations personnelles** (adresse, téléphone, identité, mots de passe, tokens, codes de vérification, données bancaires…), ni en public ni en message privé. " +
+            "Tu es seul responsable de ce que tu partages et de ce que tu exécutes. Si tu n'es pas d'accord, n'accepte pas et quitte le serveur.",
         }
       )
       .setFooter({ text: `${guild.name} · Règlement officiel`, iconURL })
@@ -271,28 +300,49 @@ function startWelcomeBot() {
 
   client.on("interactionCreate", async (interaction) => {
     try {
-      // Menu : dev ou pas -> un seul des deux rôles à la fois
+      // Menu : dev ou pas -> on mémorise seulement le choix, aucun rôle donné, aucun message.
       if (interaction.isStringSelectMenu() && interaction.customId === PROFILE_MENU_ID) {
-        const kind = interaction.values[0] === PROFILE_DEV ? PROFILE_DEV : PROFILE_NODEV;
-        const other = kind === PROFILE_DEV ? PROFILE_NODEV : PROFILE_DEV;
-        await interaction.deferReply({ ephemeral: true });
-        const role = await ensureProfileRole(interaction.guild, kind);
-        const otherRole = await ensureProfileRole(interaction.guild, other);
-        const member = await interaction.guild.members.fetch(interaction.user.id);
-        if (!member.roles.cache.has(role.id)) await member.roles.add(role, "Questionnaire d'arrivée");
-        if (member.roles.cache.has(otherRole.id)) await member.roles.remove(otherRole, "Questionnaire d'arrivée");
+        getPending(interaction.user.id).profile = interaction.values[0] === PROFILE_DEV ? PROFILE_DEV : PROFILE_NODEV;
+        await interaction.deferUpdate();
+        return;
+      }
+
+      // Menu notifications : idem, on mémorise la sélection (liste vide = aucune notification).
+      if (interaction.isStringSelectMenu() && interaction.customId === NOTIF_MENU_ID) {
+        getPending(interaction.user.id).notifs = interaction.values.filter((v) => NOTIFS[v]);
+        await interaction.deferUpdate();
+        return;
+      }
+
+      if (!interaction.isButton() || interaction.customId !== VERIFY_BUTTON_ID) return;
+
+      // Clic sur « J'accepte les règles » : c'est ici, et seulement ici, que les rôles sont donnés.
+      await interaction.deferReply({ ephemeral: true });
+      const member = await interaction.guild.members.fetch(interaction.user.id);
+      const pending = pendingChoices.get(interaction.user.id) ?? {};
+      const profile = pending.profile ?? currentProfile(member);
+      if (!profile) {
         await interaction.editReply(
-          `Profil enregistré : **${role.name}**. ` +
-            (member.roles.cache.has(verifiedRoleId) ? "" : "Tu peux maintenant cliquer sur **J'accepte les règles**.")
+          "❗ Avant d'accepter, choisis d'abord dans le **menu déroulant** si tu es développeur ou non, puis reclique sur **J'accepte les règles**."
         );
         return;
       }
 
-      // Menu notifications : la sélection devient l'état exact (cochés = ajoutés, décochés = retirés)
-      if (interaction.isStringSelectMenu() && interaction.customId === NOTIF_MENU_ID) {
-        await interaction.deferReply({ ephemeral: true });
-        const member = await interaction.guild.members.fetch(interaction.user.id);
-        const picked = new Set(interaction.values.filter((v) => NOTIFS[v]));
+      // 1) Rôle Membre
+      const alreadyMember = member.roles.cache.has(verifiedRoleId);
+      if (!alreadyMember) await member.roles.add(verifiedRoleId, "Règles acceptées");
+
+      // 2) Rôle de profil (un seul des deux à la fois)
+      const other = profile === PROFILE_DEV ? PROFILE_NODEV : PROFILE_DEV;
+      const profileRole = await ensureProfileRole(interaction.guild, profile);
+      const otherRole = await ensureProfileRole(interaction.guild, other);
+      if (!member.roles.cache.has(profileRole.id)) await member.roles.add(profileRole, "Questionnaire d'arrivée");
+      if (member.roles.cache.has(otherRole.id)) await member.roles.remove(otherRole, "Questionnaire d'arrivée");
+
+      // 3) Notifications : appliquées seulement si le menu a été touché (sinon on ne change rien)
+      let notifLine = "";
+      if (pending.notifs) {
+        const picked = new Set(pending.notifs);
         const active = [];
         for (const key of Object.keys(NOTIFS)) {
           const role = await ensureNotifRole(interaction.guild, key);
@@ -301,51 +351,38 @@ function startWelcomeBot() {
           else if (!picked.has(key) && has) await member.roles.remove(role, "Notifications retirées");
           if (picked.has(key)) active.push(`<@&${role.id}>`);
         }
-        await interaction.editReply(
-          active.length
-            ? `🔔 Notifications activées : ${active.join(" ")}\nRepasse dans le menu quand tu veux pour changer.`
-            : "🔕 Aucune notification : tu ne seras ping pour rien."
-        );
-        return;
+        notifLine = active.length ? `🔔 Notifications activées : ${active.join(" ")}\n` : "🔕 Aucune notification activée.\n";
       }
-
-      if (!interaction.isButton() || interaction.customId !== VERIFY_BUTTON_ID) return;
-
-      const member = await interaction.guild.members.fetch(interaction.user.id);
-      const profile = currentProfile(member);
-      if (!profile) {
-        await interaction.reply({
-          content: "❗ Avant d'accepter, choisis d'abord dans le **menu déroulant** si tu es développeur ou non.",
-          ephemeral: true,
-        });
-        return;
-      }
-      if (member.roles.cache.has(verifiedRoleId)) {
-        await interaction.reply({ content: "Tu as déjà le rôle Membre.", ephemeral: true });
-        return;
-      }
-      await member.roles.add(verifiedRoleId);
+      pendingChoices.delete(interaction.user.id);
 
       const chatChannel = mention(process.env.CHANNEL_ID, "#salon-avec-bot");
       const ticket = mention(process.env.TICKET_DEV_ROLE_GIVER, "le salon du ticket Dev");
+      const disclaimer =
+        "\n\n⚠️ **Rappel :** nous déclinons toute responsabilité en cas de problème avec d'autres membres " +
+        "(token grab, arnaque, phishing, malware…) ou de fuite de données. " +
+        "**N'envoie jamais d'informations personnelles.**";
+      const head =
+        (alreadyMember ? "✅ Choix mis à jour.\n" : "✅ Règles acceptées, bienvenue ! 🎉\n") +
+        `🧩 Rôle membre : <@&${verifiedRoleId}>\n` +
+        `👤 Profil : <@&${profileRole.id}>\n` +
+        notifLine;
+
       if (profile === PROFILE_DEV) {
         const langs = mention(process.env.CHOIX_LANGUE_STAFF, "le salon des langages");
-        await interaction.reply({
-          content:
-            "✅ Rôle Membre attribué, bienvenue ! 🧑‍💻\n\n" +
-            "**Pour obtenir le rôle Dev vérifié :**\n" +
+        await interaction.editReply(
+          head +
+            "\n**Pour obtenir le rôle Dev vérifié :**\n" +
             `1️⃣ Va dans ${ticket} et clique sur le bouton : un **ticket automatisé** s'ouvre (preuve GitHub ou capture d'écran, vérifiée par une IA, sans le staff).\n` +
             `2️⃣ Choisis tes **langages de programmation** dans ${langs}.\n\n` +
-            `Tu peux aussi essayer notre bot IA dans ${chatChannel}.`,
-          ephemeral: true,
-        });
+            `Tu peux aussi essayer notre bot IA dans ${chatChannel}.` +
+            disclaimer
+        );
       } else {
-        await interaction.reply({
-          content:
-            "✅ Rôle Membre attribué, bienvenue sur le serveur !\n" +
-            `Tu peux essayer notre bot IA dans ${chatChannel}. Si tu codes un jour, tu pourras demander le rôle Dev depuis ${ticket}.`,
-          ephemeral: true,
-        });
+        await interaction.editReply(
+          head +
+            `\nTu peux essayer notre bot IA dans ${chatChannel}. Si tu codes un jour, tu pourras demander le rôle Dev depuis ${ticket}.` +
+            disclaimer
+        );
       }
     } catch (err) {
       console.error("[bienvenue] Erreur lors de la vérification :", err);
