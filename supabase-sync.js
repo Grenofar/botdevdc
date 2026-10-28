@@ -317,6 +317,26 @@ async function insertAnnouncement(row) {
   });
 }
 
+// --- Aperçus publics repo-flex / repo-store (landing page) --------------------
+// Tables dédiées et structurées (pas bot_data_mirror, qui reste privé et peut
+// contenir des données sensibles d'autres bots) : upsert en masse à chaque
+// persistEntries() des bots concernés, clé = `key` (owner/repo en minuscules).
+async function upsertRepoFlexEntries(rows) {
+  if (!rows.length) return;
+  await safely("upsert repo_flex_entries", async () => {
+    const { error } = await client.from("repo_flex_entries").upsert(rows, { onConflict: "key" });
+    if (error) throw error;
+  });
+}
+
+async function upsertRepoStoreEntries(rows) {
+  if (!rows.length) return;
+  await safely("upsert repo_store_entries", async () => {
+    const { error } = await client.from("repo_store_entries").upsert(rows, { onConflict: "key" });
+    if (error) throw error;
+  });
+}
+
 // --- Compteur live (page d'accueil) -------------------------------------------
 // Une seule ligne (id fixe), réutilise le calcul déjà fait par antiraid-bot.js
 // pour ses salons stats — pas de second fetch withPresences.
@@ -340,6 +360,8 @@ async function logActivity(type, payload) {
 module.exports = {
   isEnabled: () => Boolean(client),
   upsertLevels,
+  upsertRepoFlexEntries,
+  upsertRepoStoreEntries,
   upsertServerStats,
   logActivity,
   getExistingReferralInvite,

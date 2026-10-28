@@ -15,6 +15,7 @@ const {
 const { requireAny, envAny } = require("./env-alias");
 const { loadJSON, saveJSON } = require("./store");
 const { generateWithFallback, modelChain } = require("./gemini-models");
+const supabaseSync = require("./supabase-sync");
 
 const STATE_FILE = "repostore-state.json";
 const ENTRIES_FILE = "repostore-entries.json";
@@ -107,6 +108,23 @@ function startRepoStoreBot(modBot) {
   let entries = loadJSON(ENTRIES_FILE, []);
   function persistEntries() {
     saveJSON(ENTRIES_FILE, entries);
+    // Miroir public et structuré (table dédiée, pas bot_data_mirror qui reste
+    // privé) pour l'aperçu de l'annuaire sur la landing page du site.
+    supabaseSync
+      .upsertRepoStoreEntries(
+        entries.map((e) => ({
+          key: e.key,
+          repo: e.repo,
+          url: e.url,
+          discord_id: e.userId,
+          summary: e.summary,
+          language: e.language ?? null,
+          stars: e.stars ?? 0,
+          message_url: e.messageUrl ?? null,
+          posted_at: new Date(e.postedAt).toISOString(),
+        }))
+      )
+      .catch(() => {});
   }
 
   // Analyses IA par personne (horodatages), fenêtre glissante de 24 h.

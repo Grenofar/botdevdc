@@ -143,6 +143,24 @@ function startRepoFlexBot(modBot) {
   let entries = loadJSON(ENTRIES_FILE, []);
   function persistEntries() {
     saveJSON(ENTRIES_FILE, entries);
+    // Miroir public et structuré (table dédiée, pas bot_data_mirror qui reste
+    // privé) pour l'aperçu du classement sur la landing page du site.
+    supabaseSync
+      .upsertRepoFlexEntries(
+        entries.map((e) => ({
+          key: e.key,
+          repo: e.repo,
+          url: e.url,
+          discord_id: e.userId,
+          stars: e.stars,
+          ai_score: e.aiScore,
+          score: e.score,
+          comment: e.comment,
+          language: e.language,
+          updated_at: new Date(e.updatedAt).toISOString(),
+        }))
+      )
+      .catch(() => {});
   }
 
   const lastAnalysisByUser = new Map(Object.entries(loadJSON(COOLDOWN_FILE, {})));
