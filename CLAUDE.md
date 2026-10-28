@@ -9,18 +9,19 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-**Onze bots/modules** Discord qui tournent dans **un seul process Node.js** (`index.js`) pour
+**Treize bots/modules** Discord qui tournent dans **un seul process Node.js** (`index.js`) pour
 un serveur communautaire de développeurs francophones, plus un **site web** (`sitedcdevfr/`,
 Next.js sur Vercel + Supabase) qui lit/écrit une partie de ces données. Un seul process pour
 les bots est une contrainte d'hébergement (bot-hosting.net free tier = un seul
 process/déploiement), pas un choix de design. `index.js` ne `require()` un bot que si son
 token/variable principale est réellement défini.
 
-**Deux applications/tokens Discord couvrent dix de ces bots** : `moderation-bot.js` ouvre
-un `Client` (token `MOD_DISCORD_TOKEN`) et HUIT autres modules s'attachent à ce MÊME `Client`
-au lieu d'ouvrir chacun leur propre connexion :
+**Deux applications/tokens Discord couvrent ces treize bots/modules** : `moderation-bot.js`
+ouvre un `Client` (token `MOD_DISCORD_TOKEN`) et ONZE autres modules s'attachent à ce MÊME
+`Client` au lieu d'ouvrir chacun leur propre connexion :
 `tickets-bot.js`, `antiraid-bot.js`, `events-bot.js`, `repo-flex-bot.js`, `dev-role-bot.js`,
-`repo-store-bot.js`, `levels-bot.js`, `lang-roles-bot.js`, `afk-radio-bot.js`, `referral-bot.js`.
+`repo-store-bot.js`, `levels-bot.js`, `lang-roles-bot.js`, `afk-radio-bot.js`,
+`referral-bot.js`, `gateway-bot.js`.
 Chacun de ces `startXBot(modBot)` reçoit l'objet que `startModerationBot()` renvoie
 (`{ applyStrike, client, discordToken }`, plus les exports propres à `levels-bot.js` —
 `awardRepoPost`/`awardRankBonus`/`awardReferral` — importés directement par les modules qui en
@@ -30,8 +31,8 @@ porte sans problème plusieurs listeners indépendants par événement, tant que
 / `levels_*`, etc.). La seule règle à respecter : `client.login()` ne doit être appelé
 qu'une fois TOUS les modules attachés — `startModerationBot()` ne l'appelle donc jamais,
 c'est `index.js` qui le fait (`modBot.client.login(modBot.discordToken)`) après avoir
-`require()`-é les neuf autres. Si `MOD_DISCORD_TOKEN` est absent, `modBot` est `null` et
-aucun des neuf autres ne démarre, même si leurs propres variables sont définies. Parce
+`require()`-é les onze autres. Si `MOD_DISCORD_TOKEN` est absent, `modBot` est `null` et
+aucun des onze autres ne démarre, même si leurs propres variables sont définies. Parce
 qu'ils partagent un `Client`, les intents de `moderation-bot.js` sont l'union de ce dont
 TOUS ont besoin : `Guilds`, `GuildMessages`, `MessageContent`, `GuildVoiceStates`,
 `GuildMembers`, `GuildPresences` (privilégié, pour l'anti-raid — à activer dans le Developer
@@ -195,6 +196,17 @@ support) — removed per product decision (no AI in the general dev-discussion c
   `UNIQUE` sur `referral_rewards.new_member_discord_id` côté Supabase (voir
   `supabase-sync.js`). Auto-parrainage explicitement exclu.
 
+- **`gateway-bot.js`** — La passerelle Discord ↔ Supabase pour le site : le site ne parle
+  **jamais** directement à l'API Discord (pas de token dans Vercel). Deux sens : (1) push —
+  à chaque `guildMemberAdd`/`guildMemberRemove`, et resynchronisé en intégralité au
+  démarrage, met à jour `profiles.discord_member` ; le site lit juste cette colonne, jamais
+  un appel réseau Discord à chaque page. (2) pull — toutes les 3s, lit les demandes
+  `pending` de `bot_gateway_requests` (`type` `check_membership` ou
+  `create_referral_invite`) et écrit `result`/`status` ; le site les dépose via
+  `lib/gateway.js::requestGateway()` et attend (poll court, quelques secondes) la réponse.
+  Inactif (no-op) sans `SUPABASE_URL`/`SUPABASE_SERVICE_ROLE_KEY`, comme tout ce qui dépend
+  de `supabase-sync.js`.
+
 ### Le bot avec sa propre application
 
 - **`welcome-bot.js`** — Embed de règles (champs structurés, branding serveur) + bouton de
@@ -231,10 +243,17 @@ support) — removed per product decision (no AI in the general dev-discussion c
 - `store.js` — `loadJSON`/`saveJSON` contre des fichiers plats dans `data/` (gitignored),
   écriture atomique. **Ne jette jamais** — un échec d'accès à `data/` dégrade en mode non
   persistant (loggé) plutôt que de remonter et interrompre le chargement des bots suivants
-  dans `index.js`.
-- `supabase-sync.js` — **NOUVEAU.** Pont facultatif vers Supabase, utilisé uniquement par
-  `levels-bot.js` (miroir XP/niveaux) et `referral-bot.js` (lookup/anti-double-paiement des
-  parrainages) et par le futur pont de soumissions site→bot (voir "Site" ci-dessous). Même
+  dans `index.js`. Depuis le miroir Supabase (voir ci-dessous), chaque `saveJSON()` réussi
+  déclenche aussi en fire-and-forget `supabaseSync.mirrorFile(filename, data)` — le fichier
+  local reste la copie rapide que chaque bot lit/écrit en synchrone (c'est tout l'intérêt de
+  `data/*.json` : zéro aller-retour réseau sur le chemin chaud), Supabase n'en reçoit qu'une
+  copie best-effort dans `bot_data_mirror` (une ligne JSONB par fichier), jamais attendue.
+- `supabase-sync.js` — Pont facultatif vers Supabase. Trois usages : (1) miroir dédié/typé —
+  `levels-bot.js` (XP/niveaux), `referral-bot.js`/`gateway-bot.js` (parrainage, appartenance
+  au serveur) ; (2) miroir générique — `mirrorFile()`, appelé par `store.js` pour TOUS les
+  fichiers `data/*.json`, dans `bot_data_mirror` (clé = nom de fichier, valeur = JSON brut,
+  pas de schéma dédié) ; (3) passerelle site→bot — `listPendingGatewayRequests()`/
+  `completeGatewayRequest()`/`failGatewayRequest()`, consommés par `gateway-bot.js`. Même
   philosophie que `store.js` : sans `SUPABASE_URL`/`SUPABASE_SERVICE_ROLE_KEY`, toutes ses
   fonctions deviennent des no-op silencieux et les bots tournent exactement comme avant.
   Chaque appel réseau est enveloppé (`safely()`) pour ne jamais remonter une panne Supabase
@@ -248,7 +267,7 @@ Every `*-bot.js` exports one `startXBot()` (called from `index.js`). Inside:
 2. A `discord.js` `Client` with the intents that bot needs — sauf les neuf bots qui
    réutilisent le `Client` de `moderation-bot.js` (voir "What this is"). Seuls
    `moderation-bot.js` et `welcome-bot.js` ont des appels `requireEnv()` pour un TOKEN ;
-   les neuf autres prennent un paramètre `modBot` et vérifient `modBot?.client`.
+   les onze autres prennent un paramètre `modBot` et vérifient `modBot?.client`.
 3. Bots that register slash commands do it **per-guild**, not globally, via
    `registerCommand()` (catches its own error per command).
 4. Un message permanent re-trouvé (panneau, file, classement) est suivi par **ID de
@@ -286,14 +305,28 @@ déjà en prod (modération, tickets, antiraid...). À la place :
 - **Le site lit/écrit dans Supabase** (clé `anon`/publishable, RLS stricte — voir la
   migration) : niveau/XP en lecture publique (classement), le reste scoppé à
   `auth.uid()`.
-- **Appartenance au serveur** : vérifiée côté serveur (route Next.js) via l'API REST
-  Discord (`GET /guilds/{id}/members/{userId}`, bot token) — l'OAuth Discord seul ne le dit
-  pas (le scope `guilds` liste les serveurs de la PERSONNE, pas sa présence sur LE NÔTRE).
-  Si absent : lien d'invitation affiché (`https://discord.gg/Q3NmPUxEx2`).
-- **Parrainage depuis le site** : `POST /api/referral` crée une vraie invitation Discord
-  (bot token, salon `DISCORD_REFERRAL_CHANNEL_ID`) et l'enregistre dans
-  `referral_invites`. `referral-bot.js` (côté bot) fait l'attribution XP au moment où
-  quelqu'un rejoint réellement via ce lien — voir plus haut.
+- **Le site ne parle JAMAIS directement à l'API Discord** — pas de `DISCORD_BOT_TOKEN`
+  dans Vercel. `gateway-bot.js` (sur le `Client` partagé) est la seule passerelle, dans
+  les deux sens :
+  - **push** : à chaque `guildMemberAdd`/`guildMemberRemove`, et resynchronisé en
+    intégralité au démarrage (`resyncAllMembership`), le bot met à jour
+    `profiles.discord_member` — le site lit juste cette colonne (`dashboard/page.js`),
+    jamais un appel réseau vers Discord à chaque chargement de page.
+  - **pull** : pour une action ponctuelle (créer une invitation de parrainage, forcer une
+    vérification juste après une première connexion), le site dépose une ligne dans
+    `bot_gateway_requests` (`type`/`payload`) via `lib/gateway.js` (`requestGateway()`,
+    insère puis poll jusqu'à ~6s) et `gateway-bot.js` la traite au tick suivant (toutes les
+    3s) en écrivant `result`/`status`. **Pas une vraie passerelle temps réel** — un délai de
+    quelques secondes est attendu et acceptable pour ces deux actions, jamais pour une
+    lecture de page.
+  - Si absent du serveur : lien d'invitation affiché (`NEXT_PUBLIC_DISCORD_INVITE_URL`,
+    `https://discord.gg/Q3NmPUxEx2`).
+- **Parrainage depuis le site** : `POST /api/referral` dépose une demande
+  `create_referral_invite` (payload `{ inviterDiscordId }`) ; `gateway-bot.js` crée la vraie
+  invitation Discord (salon `REFERRAL_CHANNEL_ID`, côté bot) et l'enregistre dans
+  `referral_invites` (réutilise une invitation existante plutôt que d'en recréer une à
+  chaque clic). `referral-bot.js` fait l'attribution XP au moment où quelqu'un rejoint
+  réellement via ce lien — voir plus haut.
 - **Repo-flex/repo-store depuis le site** : le site écrit une ligne `pending` dans
   `site_submissions` (RLS : chacun ne peut insérer/lire que ses propres lignes). **Pas
   encore implémenté côté bot** : il reste à écrire un petit poller dans

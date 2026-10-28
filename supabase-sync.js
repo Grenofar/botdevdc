@@ -45,6 +45,37 @@ async function upsertLevels(rows) {
   });
 }
 
+/** Dernière invitation déjà créée pour ce parrain, ou null. Évite d'en créer une nouvelle à chaque clic. */
+async function getExistingReferralInvite(inviterDiscordId) {
+  return safely(
+    "lookup referral_invites (existing)",
+    async () => {
+      const { data, error } = await client
+        .from("referral_invites")
+        .select("code, invite_url")
+        .eq("inviter_discord_id", inviterDiscordId)
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (error) throw error;
+      return data;
+    },
+    null
+  );
+}
+
+async function recordReferralInvite(code, inviterDiscordId, inviteUrl, channelId) {
+  await safely("insert referral_invites", async () => {
+    const { error } = await client.from("referral_invites").insert({
+      code,
+      inviter_discord_id: inviterDiscordId,
+      invite_url: inviteUrl,
+      channel_id: channelId,
+    });
+    if (error) throw error;
+  });
+}
+
 /** Renvoie l'inviterDiscordId si ce code de parrainage existe, sinon null. Ne jette jamais. */
 async function getReferralInviter(code) {
   return safely(
@@ -115,11 +146,99 @@ async function markSubmission(id, status, result, errorMsg) {
   });
 }
 
+// --- Passerelle générique "site -> bot" --------------------------------------
+// Le site n'appelle plus JAMAIS l'API Discord directement (plus besoin du
+// token bot dans Vercel) : il dépose une demande ici, une route Next.js
+// l'attend brièvement (quelques secondes), et c'est le bot qui l'exécute via
+// listPendingGatewayRequests()/completeGatewayRequest() ci-dessous.
+async function listPendingGatewayRequests(type) {
+  return safely(
+    "lookup bot_gateway_requests",
+    async () => {
+      const { data, error } = await client
+        .from("bot_gateway_requests")
+        .select("id, type, payload, created_at")
+        .eq("type", type)
+        .eq("status", "pending")
+        .order("created_at", { ascending: true });
+      if (error) throw error;
+      return data || [];
+    },
+    []
+  );
+}
+
+async function completeGatewayRequest(id, result) {
+  await safely("complete bot_gateway_requests", async () => {
+    const { error } = await client
+      .from("bot_gateway_requests")
+      .update({ status: "done", result: result ?? null, processed_at: new Date().toISOString() })
+      .eq("id", id);
+    if (error) throw error;
+  });
+}
+
+async function failGatewayRequest(id, errorMsg) {
+  await safely("fail bot_gateway_requests", async () => {
+    const { error } = await client
+      .from("bot_gateway_requests")
+      .update({ status: "error", error: String(errorMsg), processed_at: new Date().toISOString() })
+      .eq("id", id);
+    if (error) throw error;
+  });
+}
+
+/** Met à jour le miroir d'appartenance au serveur (colonne profiles.discord_member). */
+async function setDiscordMember(discordId, isMember) {
+  await safely("update profiles.discord_member", async () => {
+    const { error } = await client
+      .from("profiles")
+      .update({ discord_member: isMember, updated_at: new Date().toISOString() })
+      .eq("discord_id", discordId);
+    if (error) throw error;
+  });
+}
+
+/** Tous les discord_id connus du site (pour la resynchro complète au démarrage). */
+async function listAllProfileDiscordIds() {
+  return safely(
+    "list profiles",
+    async () => {
+      const { data, error } = await client.from("profiles").select("discord_id");
+      if (error) throw error;
+      return (data || []).map((r) => r.discord_id);
+    },
+    []
+  );
+}
+
+// --- Miroir générique de data/*.json ------------------------------------------
+// Appelé par store.js à chaque saveJSON() : les fichiers restent la source
+// rapide que les bots lisent/écrivent localement, Supabase n'en reçoit qu'une
+// copie best-effort pour que d'autres outils (site, dashboards futurs...)
+// puissent lire sans avoir à parler au process du bot.
+async function mirrorFile(fileName, data) {
+  await safely("mirror bot_data_mirror", async () => {
+    const { error } = await client
+      .from("bot_data_mirror")
+      .upsert({ file_name: fileName, data, updated_at: new Date().toISOString() }, { onConflict: "file_name" });
+    if (error) throw error;
+  });
+}
+
 module.exports = {
   isEnabled: () => Boolean(client),
   upsertLevels,
+  getExistingReferralInvite,
+  recordReferralInvite,
   getReferralInviter,
   recordReferralReward,
   listPendingSubmissions,
   markSubmission,
+  listPendingGatewayRequests,
+  completeGatewayRequest,
+  failGatewayRequest,
+  setDiscordMember,
+  listAllProfileDiscordIds,
+  mirrorFile,
 };

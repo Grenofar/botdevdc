@@ -31,6 +31,7 @@ if (process.env.MOD_DISCORD_TOKEN) {
     require("./lang-roles-bot").startLangRolesBot(modBot);
     require("./afk-radio-bot").startAfkRadioBot(modBot);
     require("./referral-bot").startReferralBot(modBot);
+    require("./gateway-bot").startGatewayBot(modBot);
     modBot.client.login(modBot.discordToken);
   }
 } else {

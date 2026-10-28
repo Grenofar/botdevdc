@@ -2,6 +2,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const supabaseSync = require("./supabase-sync");
 
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
 
@@ -54,7 +55,14 @@ function saveJSON(filename, data) {
     fs.renameSync(tmpPath, filePath);
   } catch (err) {
     console.error(`[store] Échec d'écriture de ${filename} :`, err.message);
+    return;
   }
+  // Fire-and-forget : le fichier local reste la copie rapide que les bots
+  // lisent/écrivent en synchrone, Supabase n'est qu'un miroir best-effort
+  // (no-op silencieux sans SUPABASE_URL/SUPABASE_SERVICE_ROLE_KEY — voir
+  // supabase-sync.js). Ne jamais attendre ce miroir ici : ça ferait de
+  // chaque saveJSON() un appel réseau, dans un module qui doit rester synchrone.
+  supabaseSync.mirrorFile(filename, data).catch(() => {});
 }
 
 module.exports = { loadJSON, saveJSON };
