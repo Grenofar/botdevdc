@@ -126,6 +126,8 @@ function startRepoStoreBot(modBot) {
       )
       .catch(() => {});
   }
+  // Backfill au démarrage : même raison que levels-bot.js/repo-flex-bot.js.
+  if (entries.length) persistEntries();
 
   // Analyses IA par personne (horodatages), fenêtre glissante de 24 h.
   const usageByUser = new Map(Object.entries(loadJSON(USAGE_FILE, {})));

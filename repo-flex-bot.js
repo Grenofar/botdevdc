@@ -162,6 +162,10 @@ function startRepoFlexBot(modBot) {
       )
       .catch(() => {});
   }
+  // Backfill au démarrage : sans ça, les entrées déjà flexées avant que ce
+  // miroir existe ne remonteraient vers Supabase qu'au prochain (re-)flex —
+  // même raison que le backfill de levels-bot.js.
+  if (entries.length) persistEntries();
 
   const lastAnalysisByUser = new Map(Object.entries(loadJSON(COOLDOWN_FILE, {})));
   function persistCooldown() {
