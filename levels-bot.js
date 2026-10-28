@@ -549,15 +549,25 @@ function startLevelsBot(modBot) {
     ensureDevOnlyArea(guild, currentDevRoleId());
 
     const syncAllToSupabase = () => {
-      const rows = Object.entries(state.users).map(([discord_id, u]) => ({
-        discord_id,
-        xp: u.xp,
-        msgs: u.msgs,
-        voice_min: u.voiceMin,
-        repos: u.repos,
-        rank_xp: u.rankXp,
-        level: levelFromXp(u.xp).level,
-      }));
+      // Pseudo/avatar pris dans le cache du Client (pas de fetch() : coûterait
+      // une requête REST par membre à chaque tick) — un membre jamais vu depuis
+      // le démarrage du bot remonte juste sans pseudo, l'annuaire du site gère
+      // ce cas (repli sur l'ID). resyncAllRoles() ci-dessus liste déjà tout le
+      // monde par REST au démarrage, ce qui peuple ce cache pour la quasi-totalité.
+      const rows = Object.entries(state.users).map(([discord_id, u]) => {
+        const member = guild.members.cache.get(discord_id);
+        return {
+          discord_id,
+          xp: u.xp,
+          msgs: u.msgs,
+          voice_min: u.voiceMin,
+          repos: u.repos,
+          rank_xp: u.rankXp,
+          level: levelFromXp(u.xp).level,
+          discord_username: member?.user.username || null,
+          avatar_url: member?.displayAvatarURL({ size: 128 }) || null,
+        };
+      });
       return supabaseSync.upsertLevels(rows).catch((err) => console.error("[niveaux] Synchro Supabase :", err));
     };
     // Backfill au démarrage : sans ça, un compte dont l'XP n'a pas bougé

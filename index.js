@@ -32,6 +32,8 @@ if (process.env.MOD_DISCORD_TOKEN) {
     require("./afk-radio-bot").startAfkRadioBot(modBot);
     require("./referral-bot").startReferralBot(modBot);
     require("./gateway-bot").startGatewayBot(modBot);
+    require("./giveaway-bot").startGiveawayBot(modBot);
+    require("./announcements-bot").startAnnouncementsBot(modBot);
     modBot.client.login(modBot.discordToken);
   }
 } else {

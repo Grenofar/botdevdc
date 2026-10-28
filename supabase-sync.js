@@ -226,6 +226,97 @@ async function mirrorFile(fileName, data) {
   });
 }
 
+// --- Giveaways (créés sur le site, postés/gérés par le bot) ------------------
+async function listPendingGiveaways() {
+  return safely(
+    "lookup giveaways (pending)",
+    async () => {
+      const { data, error } = await client
+        .from("giveaways")
+        .select("*")
+        .eq("status", "pending")
+        .order("created_at", { ascending: true });
+      if (error) throw error;
+      return data || [];
+    },
+    []
+  );
+}
+
+async function activateGiveaway(id, messageId) {
+  await safely("activate giveaway", async () => {
+    const { error } = await client.from("giveaways").update({ status: "active", message_id: messageId }).eq("id", id);
+    if (error) throw error;
+  });
+}
+
+async function cancelGiveaway(id, reason) {
+  await safely("cancel giveaway", async () => {
+    const { error } = await client.from("giveaways").update({ status: "cancelled", winners: { reason } }).eq("id", id);
+    if (error) throw error;
+  });
+}
+
+/** Giveaways actifs dont l'heure de fin est passée — à tirer au sort. */
+async function listDueGiveaways() {
+  return safely(
+    "lookup giveaways (due)",
+    async () => {
+      const { data, error } = await client
+        .from("giveaways")
+        .select("*")
+        .eq("status", "active")
+        .lte("ends_at", new Date().toISOString());
+      if (error) throw error;
+      return data || [];
+    },
+    []
+  );
+}
+
+/** true si c'est bien CE clic qui a enregistré la participation (pas déjà inscrit). */
+async function recordGiveawayEntry(giveawayId, discordId) {
+  return safely(
+    "insert giveaway_entries",
+    async () => {
+      const { error } = await client.from("giveaway_entries").insert({ giveaway_id: giveawayId, discord_id: discordId });
+      if (error) {
+        if (error.code === "23505") return false; // déjà inscrit
+        throw error;
+      }
+      return true;
+    },
+    false
+  );
+}
+
+async function listGiveawayEntries(giveawayId) {
+  return safely(
+    "lookup giveaway_entries",
+    async () => {
+      const { data, error } = await client.from("giveaway_entries").select("discord_id").eq("giveaway_id", giveawayId);
+      if (error) throw error;
+      return (data || []).map((r) => r.discord_id);
+    },
+    []
+  );
+}
+
+async function finishGiveaway(id, winners) {
+  await safely("finish giveaway", async () => {
+    const { error } = await client.from("giveaways").update({ status: "ended", winners }).eq("id", id);
+    if (error) throw error;
+  });
+}
+
+// --- Annonces / nouveautés (miroir d'un ou plusieurs salons Discord) ---------
+async function insertAnnouncement(row) {
+  await safely("insert announcement", async () => {
+    const { error } = await client.from("announcements").upsert(row, { onConflict: "message_id" });
+    if (error) throw error;
+  });
+}
+
 module.exports = {
   isEnabled: () => Boolean(client),
   upsertLevels,
@@ -241,4 +332,12 @@ module.exports = {
   setDiscordMember,
   listAllProfileDiscordIds,
   mirrorFile,
+  listPendingGiveaways,
+  activateGiveaway,
+  cancelGiveaway,
+  listDueGiveaways,
+  recordGiveawayEntry,
+  listGiveawayEntries,
+  finishGiveaway,
+  insertAnnouncement,
 };
