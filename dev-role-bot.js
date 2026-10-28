@@ -13,10 +13,11 @@ const LINKS_FILE = "devrole-links.json";
 const OPEN_BUTTON_ID = "devrole_open";
 
 const COOLDOWN_MS = 24 * 60 * 60 * 1000; // 1 refus par jour max : borne l'usage de l'IA
-const TICKET_TTL_MS = 30 * 60 * 1000; // temps pour envoyer ses preuves
-const GITHUB_CONFIDENCE_MIN = 60;
-const IMAGE_MAX_BYTES = 8 * 1024 * 1024;
-const ALLOWED_IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp"];
+const TICKET_TTL_MS = 30 * 60 * 1000; // temps pour envoyer sa preuve
+// Score sur 100 attribué par l'IA après analyse de tous les repos du compte —
+// au-dessus de ce seuil, le rôle Dev est accordé. Remplace l'ancien binaire
+// isDeveloper+confidence par une seule note, plus simple à calibrer.
+const DEV_SCORE_THRESHOLD = 50;
 
 // Extrait le pseudo GitHub d'un lien de profil (ou de repo) dans un message.
 function parseGithubLogin(text) {
@@ -33,9 +34,9 @@ function buildPanelMessage(devRoleId) {
     .setDescription(
       `Clique sur le bouton : un fil privé s'ouvre et une IA vérifie que tu es bien développeur pour te donner <@&${devRoleId}>. ` +
         "Aucune intervention du staff.\n\n" +
-        "**Deux façons de le prouver (l'une ou l'autre, ou les deux)**\n" +
-        "🐙 **GitHub** : tu ajoutes un code dans la bio de ton profil GitHub, puis tu envoies le lien de ton profil.\n" +
-        "📸 **Photo** : tu envoies une capture d'écran de ton éditeur/terminal où le code est écrit, à côté de ton travail.\n\n" +
+        "🐙 **Comment ça marche** : tu ajoutes un code dans la bio de ton profil GitHub (preuve que le compte est bien le " +
+        "tien), puis tu envoies le lien de ton profil. L'IA analyse ensuite l'ensemble de tes repos et leur donne une " +
+        `note sur 100 — au-dessus de **${DEV_SCORE_THRESHOLD}/100**, le rôle est accordé automatiquement.\n\n` +
         "⏳ Après un refus, tu pourras retenter dans 24 h."
     );
   const row = new ActionRowBuilder().addComponents(
@@ -62,8 +63,6 @@ function startDevRoleBot(modBot) {
   }
   const githubToken = process.env.GITHUB_TOKEN || null; // optionnel, sans permission
   const geminiModel = process.env.GEMINI_MODEL || "gemini-3.6-flash";
-  // Modèle rapide pour lire les captures (la lecture d'un code court n'a pas besoin du gros modèle).
-  const visionModel = process.env.GEMINI_VISION_MODEL || "gemini-3.5-flash-lite";
   const client = modBot.client;
 
   const state = loadJSON(STATE_FILE, { panelMessageId: null, devRoleId: null });
@@ -204,9 +203,11 @@ function startDevRoleBot(modBot) {
       return { state: "refused", text: "🐙 Ce compte GitHub a déjà servi à valider quelqu'un d'autre." };
     }
 
+    // per_page=100 (max GitHub) plutôt que 15 : "tous les repos" doit vraiment
+    // couvrir l'ensemble des repos owned, pas juste un échantillon récent.
     let repos = [];
     try {
-      const r = await githubGet(`/users/${encodeURIComponent(profile.login)}/repos?type=owner&sort=pushed&per_page=15`);
+      const r = await githubGet(`/users/${encodeURIComponent(profile.login)}/repos?type=owner&sort=pushed&per_page=100`);
       if (r.ok) repos = await r.json();
     } catch {
       /* on continue avec la liste vide */
@@ -215,10 +216,13 @@ function startDevRoleBot(modBot) {
     try {
       const verdict = await callGeminiJson({
         system:
-          "Tu décides si un compte GitHub appartient à une personne qui programme réellement, pour lui donner un rôle " +
-          "'Développeur' sur un serveur de développeurs. Appuie-toi sur : repos personnels non-forks avec du vrai code, " +
-          "activité répartie dans le temps, diversité, ancienneté. Un compte vide, avec seulement des forks ou des repos " +
-          "triviaux/copiés → isDeveloper=false. Un débutant avec un vrai projet perso → isDeveloper=true. " +
+          "Tu notes sur 100 si un compte GitHub appartient à une personne qui programme réellement, pour lui donner un " +
+          "rôle 'Développeur' sur un serveur de développeurs. Analyse L'ENSEMBLE des repos fournis (pas juste les " +
+          "premiers) : repos personnels non-forks avec du vrai code, diversité des langages/projets, activité répartie " +
+          "dans le temps, ancienneté du compte, qualité perçue (noms/descriptions, tailles, étoiles comme signal faible). " +
+          "Un compte vide, avec seulement des forks ou des repos triviaux/copiés (hello-world, tutoriels recopiés) → " +
+          "note basse (<30). Un débutant avec un ou deux vrais projets perso → note autour de 50-70. Un profil actif " +
+          "avec plusieurs projets substantiels → note haute (>80). " +
           UNTRUSTED_NOTE +
           "La raison fait 1 à 2 phrases en français.",
         parts: [
@@ -229,7 +233,7 @@ function startDevRoleBot(modBot) {
               createdAt: profile.created_at,
               publicRepos: profile.public_repos,
               followers: profile.followers,
-              recentOwnRepos: repos.map((r) => ({
+              ownRepos: repos.map((r) => ({
                 name: r.name,
                 description: r.description,
                 language: r.language,
@@ -244,80 +248,20 @@ function startDevRoleBot(modBot) {
         ],
         schema: {
           type: "OBJECT",
-          properties: { isDeveloper: { type: "BOOLEAN" }, confidence: { type: "INTEGER" }, reason: { type: "STRING" } },
-          required: ["isDeveloper", "confidence", "reason"],
+          properties: { score: { type: "INTEGER" }, reason: { type: "STRING" } },
+          required: ["score", "reason"],
         },
+        maxOutputTokens: 600,
       });
-      const passed = Boolean(verdict.isDeveloper) && Number(verdict.confidence) >= GITHUB_CONFIDENCE_MIN;
+      const score = Math.max(0, Math.min(100, Number(verdict.score) || 0));
+      const passed = score > DEV_SCORE_THRESHOLD;
       return {
         state: passed ? "passed" : "refused",
         githubLogin: profile.login,
-        text: `🐙 GitHub (**${profile.login}**) : ${passed ? "✅" : "❌"} ${String(verdict.reason || "").slice(0, 300)}`,
+        text: `🐙 GitHub (**${profile.login}**) : ${passed ? "✅" : "❌"} ${score}/100 — ${String(verdict.reason || "").slice(0, 300)}`,
       };
     } catch (err) {
       console.error("[dev-role] Erreur analyse IA (GitHub) :", err);
-      return { state: "retry", text: "🤖 L'analyse IA est indisponible, réessaie dans quelques minutes (rien n'est consommé)." };
-    }
-  }
-
-  async function checkPhoto(attachment, entry) {
-    // Téléchargement de la version réduite (proxy média Discord, WebP ≤ 1600 px) : bien plus légère
-    // qu'une capture 4K brute, donc transfert et analyse beaucoup plus rapides. Repli sur l'original.
-    let data;
-    let mimeType = "image/webp";
-    try {
-      const fetchBuf = async (url) => {
-        const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return Buffer.from(await res.arrayBuffer());
-      };
-      let buf = null;
-      if (attachment.proxyURL) {
-        const small = new URL(attachment.proxyURL);
-        small.searchParams.set("format", "webp");
-        small.searchParams.set("quality", "high");
-        small.searchParams.set("width", String(Math.min(attachment.width || 1600, 1600)));
-        small.searchParams.set("height", String(Math.min(attachment.height || 1600, 1600)));
-        buf = await fetchBuf(small.toString()).catch(() => null);
-      }
-      if (!buf) {
-        buf = await fetchBuf(attachment.url);
-        mimeType = attachment.contentType.split(";")[0];
-      }
-      data = buf.toString("base64");
-    } catch (err) {
-      console.error("[dev-role] Échec téléchargement de l'image :", err);
-      return { state: "retry", text: "📸 Impossible de lire ton image, renvoie-la." };
-    }
-
-    try {
-      const verdict = await callGeminiJson({
-        system:
-          "On te montre une capture d'écran/photo envoyée par quelqu'un qui veut le rôle 'Développeur'. Réponds : " +
-          "(1) codeVisible : le code attendu (fourni en texte) est-il écrit EXACTEMENT et lisiblement dans l'image ? " +
-          "(2) showsRealDevWork : l'image montre-t-elle un vrai environnement de développement (éditeur/IDE, terminal, " +
-          "code source réel) et non une image de stock, un site web quelconque ou un montage évident ? " +
-          UNTRUSTED_NOTE +
-          "La raison fait 1 à 2 phrases en français.",
-        parts: [{ text: JSON.stringify({ expectedCode: entry.code }) }, { inlineData: { mimeType, data } }],
-        model: visionModel,
-        maxOutputTokens: 300,
-        schema: {
-          type: "OBJECT",
-          properties: { codeVisible: { type: "BOOLEAN" }, showsRealDevWork: { type: "BOOLEAN" }, reason: { type: "STRING" } },
-          required: ["codeVisible", "showsRealDevWork", "reason"],
-        },
-      });
-      if (!verdict.codeVisible) {
-        return {
-          state: "retry",
-          text: `📸 Je ne vois pas le code \`${entry.code}\` lisiblement dans ta capture. Écris-le dans ton éditeur/terminal et renvoie une image nette.`,
-        };
-      }
-      const passed = Boolean(verdict.showsRealDevWork);
-      return { state: passed ? "passed" : "refused", text: `📸 Photo : ${passed ? "✅" : "❌"} ${String(verdict.reason || "").slice(0, 300)}` };
-    } catch (err) {
-      console.error("[dev-role] Erreur analyse IA (photo) :", err);
       return { state: "retry", text: "🤖 L'analyse IA est indisponible, réessaie dans quelques minutes (rien n'est consommé)." };
     }
   }
@@ -400,11 +344,9 @@ function startDevRoleBot(modBot) {
       await thread
         .send(
           `${interaction.user} voici ton code : \`${code}\` (valable 30 minutes)\n\n` +
-            "**Option GitHub** 🐙 — ajoute ce code dans la **bio** de ton profil GitHub " +
-            "(github.com → *Edit profile* → *Bio*), puis envoie ici le lien de ton profil (`https://github.com/ton-pseudo`).\n" +
-            "**Option photo** 📸 — écris ce code dans ton éditeur ou ton terminal, à côté de ton code/projet, et envoie ici " +
-            "la capture (PNG/JPEG/WebP, nette et lisible).\n\n" +
-            "Tu peux faire l'une, l'autre, ou les deux. L'IA analyse ce que tu envoies — **les images sont analysées par une IA**. " +
+            "🐙 Ajoute ce code dans la **bio** de ton profil GitHub (github.com → *Edit profile* → *Bio*), attends une " +
+            "minute, puis envoie ici le lien de ton profil (`https://github.com/ton-pseudo`).\n\n" +
+            "L'IA analysera ensuite l'ensemble de tes repos pour te noter sur 100. " +
             "Tu pourras retirer le code de ta bio ensuite."
         )
         .catch(() => {});
@@ -434,14 +376,9 @@ function startDevRoleBot(modBot) {
     }
 
     const login = parseGithubLogin(message.content);
-    const image = message.attachments.find(
-      (a) => a.contentType && ALLOWED_IMAGE_TYPES.includes(a.contentType.split(";")[0]) && a.size <= IMAGE_MAX_BYTES
-    );
-    if (!login && !image) {
-      if (message.content.trim() || message.attachments.size > 0) {
-        await message.channel
-          .send("Envoie un **lien de profil GitHub** (`https://github.com/ton-pseudo`) et/ou une **capture d'écran** (PNG/JPEG/WebP, 8 Mo max).")
-          .catch(() => {});
+    if (!login) {
+      if (message.content.trim()) {
+        await message.channel.send("Envoie un **lien de profil GitHub** (`https://github.com/ton-pseudo`).").catch(() => {});
       }
       return;
     }
@@ -455,49 +392,42 @@ function startDevRoleBot(modBot) {
     try {
       await message.channel.sendTyping().catch(() => {});
 
-      // GitHub et photo en parallèle (au lieu de l'un après l'autre).
-      const results = await Promise.all([
-        login ? checkGithub(login, entry, userId) : null,
-        image ? checkPhoto(image, entry) : null,
-      ]).then((r) => r.filter(Boolean));
+      const result = await checkGithub(login, entry, userId);
 
-      const summary = results.map((r) => r.text).join("\n");
-      const passed = results.find((r) => r.state === "passed");
-
-      if (passed) {
+      if (result.state === "passed") {
         await ensureDevRole(message.guild);
         const member = await message.guild.members.fetch(userId).catch(() => null);
         const added = member && devRoleId ? await member.roles.add(devRoleId).then(() => true).catch(() => false) : false;
         if (!added) {
           console.error("[dev-role] Impossible d'attribuer DEV_ROLE (rôle du bot trop bas dans la hiérarchie ?).");
           await message.channel
-            .send(`${summary}\n\n⚠️ Tu es validé·e mais je n'arrive pas à te donner le rôle (permissions). Préviens un admin.`)
+            .send(`${result.text}\n\n⚠️ Tu es validé·e mais je n'arrive pas à te donner le rôle (permissions). Préviens un admin.`)
             .catch(() => {});
           return;
         }
-        if (passed.githubLogin) {
-          githubLinks[passed.githubLogin.toLowerCase()] = userId;
+        if (result.githubLogin) {
+          githubLinks[result.githubLogin.toLowerCase()] = userId;
           persistLinks();
         }
         active.delete(message.channelId);
-        await message.channel.send(`${summary}\n\n🎉 Bienvenue chez les devs ! Tu as maintenant le rôle <@&${devRoleId}>.`).catch(() => {});
+        await message.channel.send(`${result.text}\n\n🎉 Bienvenue chez les devs ! Tu as maintenant le rôle <@&${devRoleId}>.`).catch(() => {});
         await message.channel.setArchived(true, "Rôle Dev attribué").catch(() => {});
         return;
       }
 
-      if (results.every((r) => r.state === "refused")) {
+      if (result.state === "refused") {
         lastRefusalByUser.set(userId, Date.now());
         persistCooldown();
         active.delete(message.channelId);
         await message.channel
-          .send(`${summary}\n\n❌ Demande refusée. Tu pourras retenter dans 24 h avec de meilleures preuves.`)
+          .send(`${result.text}\n\n❌ Demande refusée. Tu pourras retenter dans 24 h avec un profil plus complet.`)
           .catch(() => {});
         await message.channel.setArchived(true, "Demande du rôle Dev refusée").catch(() => {});
         return;
       }
 
       // Pas de décision (code introuvable, IA indisponible...) : le ticket reste ouvert.
-      await message.channel.send(summary).catch(() => {});
+      await message.channel.send(result.text).catch(() => {});
     } finally {
       analyzing.delete(userId);
     }

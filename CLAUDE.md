@@ -136,11 +136,13 @@ support) — removed per product decision (no AI in the general dev-discussion c
   post), `data/repostore-usage.json` (fenêtre glissante 24h), `data/repostore-state.json`.
 
 - **`dev-role-bot.js`** — Attribution du rôle Dev 100% automatisée par IA, zéro staff.
-  Bouton → `PrivateThread` avec code aléatoire → preuve via **GitHub** (code collé dans la
-  bio + lien profil, Gemini juge l'historique de repos) et/ou **photo** (capture d'écran de
-  code, un modèle vision vérifie que c'est lisible ET un vrai environnement de dev). L'une
-  des deux preuves suffit ; un double refus déclenche un cooldown de 24h ; un résultat
-  incertain/IA en panne ("retry") ne consomme rien et laisse le ticket ouvert — à
+  Bouton → `PrivateThread` avec code aléatoire → code collé dans la **bio GitHub** (preuve
+  que le compte est bien le sien), puis lien du profil envoyé dans le fil. Gemini analyse
+  alors **tous les repos owned** du compte (`per_page=100`, pas un échantillon) et renvoie
+  une note `score` sur 100 plutôt qu'un simple booléen — rôle accordé si `score > 50`
+  (`DEV_SCORE_THRESHOLD`). L'ancienne option "capture d'écran de code" a été retirée
+  (plus de vérification par photo/vision). Un refus déclenche un cooldown de 24h ; un
+  résultat incertain/IA en panne ("retry") ne consomme rien et laisse le ticket ouvert — à
   l'inverse du pattern "échec = escalade" de `tickets-bot.js`. Un compte GitHub ne peut
   valider qu'un seul compte Discord (`data/devrole-links.json`). Le rôle Dev est
   trouvé-ou-créé puis republié dans `process.env.DEV_ROLE` pour les autres bots (lecture
