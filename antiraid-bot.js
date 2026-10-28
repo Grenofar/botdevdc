@@ -9,6 +9,7 @@ const {
 } = require("discord.js");
 const { requireEnv } = require("./env");
 const { GeminiClient } = require("./gemini");
+const supabaseSync = require("./supabase-sync");
 
 // --- Réglages (ajustables selon la taille/activité réelle du serveur) ---
 const RAID_JOIN_THRESHOLD = Number(process.env.ANTIRAID_JOIN_THRESHOLD) || 6;
@@ -146,6 +147,10 @@ async function refreshStatsChannels(guild, channels) {
   await channels.onlineChannel.setName(`${STATS_ONLINE_PREFIX} : ${onlineCount}`).catch((err) => {
     console.error("[antiraid] Échec renommage salon en ligne :", err);
   });
+
+  // Même calcul, réutilisé pour le compteur live affiché sur le site (voir
+  // supabase-sync.js::upsertServerStats) — pas de second fetch withPresences.
+  supabaseSync.upsertServerStats(memberCount, onlineCount).catch(() => {});
 }
 
 // Partage le Client de modération (voir startModerationBot()) au lieu

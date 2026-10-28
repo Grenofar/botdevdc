@@ -338,6 +338,9 @@ async function addXp(member, baseXp, onCounted) {
       await grantLevel10Unlock(member).catch((err) => console.error(`[niveaux] Déblocage niveau 10 impossible pour ${member.id} :`, err));
     }
     announceLevelUp(member, after).catch(() => {});
+    supabaseSync
+      .logActivity("level_up", { discordId: member.id, username: member.user.username, level: after })
+      .catch(() => {});
   }
   return gain;
 }

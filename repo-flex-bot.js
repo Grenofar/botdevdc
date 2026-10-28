@@ -14,6 +14,7 @@ const { requireEnv } = require("./env");
 const { loadJSON, saveJSON } = require("./store");
 const { generateWithFallback, modelChain } = require("./gemini-models");
 const levels = require("./levels-bot");
+const supabaseSync = require("./supabase-sync");
 
 const STATE_FILE = "repoflex-state.json";
 const ENTRIES_FILE = "repoflex-entries.json";
@@ -516,7 +517,10 @@ function startRepoFlexBot(modBot) {
           // XP du système de niveaux : repo nouveau (pas un re-flex du même) + bonus quand un repo ENTRE dans le top 3.
           let xpGain = 0;
           try {
-            if (wasNew) xpGain += await levels.awardRepoPost(userId);
+            if (wasNew) {
+              xpGain += await levels.awardRepoPost(userId);
+              supabaseSync.logActivity("repo_flex", { discordId: userId, repo: repo.full_name, url: repo.html_url, score }).catch(() => {});
+            }
             const top3After = sortEntries(entries).slice(0, 3);
             for (let i = 0; i < top3After.length; i++) {
               if (top3Before.has(top3After[i].key)) continue;

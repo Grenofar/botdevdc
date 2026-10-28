@@ -317,9 +317,31 @@ async function insertAnnouncement(row) {
   });
 }
 
+// --- Compteur live (page d'accueil) -------------------------------------------
+// Une seule ligne (id fixe), réutilise le calcul déjà fait par antiraid-bot.js
+// pour ses salons stats — pas de second fetch withPresences.
+async function upsertServerStats(memberCount, onlineCount) {
+  await safely("upsert server_stats", async () => {
+    const { error } = await client
+      .from("server_stats")
+      .upsert({ id: 1, member_count: memberCount, online_count: onlineCount, updated_at: new Date().toISOString() });
+    if (error) throw error;
+  });
+}
+
+// --- Fil d'activité (page d'accueil / dashboard) -------------------------------
+async function logActivity(type, payload) {
+  await safely("insert activity_events", async () => {
+    const { error } = await client.from("activity_events").insert({ type, payload });
+    if (error) throw error;
+  });
+}
+
 module.exports = {
   isEnabled: () => Boolean(client),
   upsertLevels,
+  upsertServerStats,
+  logActivity,
   getExistingReferralInvite,
   recordReferralInvite,
   getReferralInviter,

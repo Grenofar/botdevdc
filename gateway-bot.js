@@ -84,6 +84,7 @@ function startGatewayBot(modBot) {
 
   client.on("guildMemberAdd", (member) => {
     supabaseSync.setDiscordMember(member.id, true).catch(() => {});
+    supabaseSync.logActivity("member_join", { discordId: member.id, username: member.user.username }).catch(() => {});
   });
   client.on("guildMemberRemove", (member) => {
     supabaseSync.setDiscordMember(member.id, false).catch(() => {});
