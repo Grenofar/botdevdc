@@ -13,10 +13,15 @@
 //             (toutes les 3s — rapide pour rester utilisable depuis une page
 //             qui attend la réponse, mais pas une vraie connexion temps réel).
 
+const { ActionRowBuilder, ButtonBuilder, ButtonStyle } = require("discord.js");
 const supabaseSync = require("./supabase-sync");
 
 const POLL_MS = 3000;
 const REFERRAL_CHANNEL_ID = process.env.REFERRAL_CHANNEL_ID || process.env.DISCORD_REFERRAL_CHANNEL_ID || null;
+// Même liste que le site pour "qui peut créer un giveaway" — réutilisée ici
+// car c'est la même personne qui doit pouvoir déclencher une annonce (déposée
+// directement dans Supabase, pas depuis une page du site pour l'instant).
+const ANNOUNCE_ADMIN_IDS = (process.env.GIVEAWAY_ADMIN_IDS || "").split(",").map((s) => s.trim()).filter(Boolean);
 
 async function handleCheckMembership(guild, req) {
   const discordId = req.payload?.discordId;
@@ -48,12 +53,37 @@ async function handleCreateReferralInvite(guild, req) {
   await supabaseSync.completeGatewayRequest(req.id, { url });
 }
 
+async function handlePostAnnouncement(guild, req) {
+  const { channelId, content, requestedBy, buttonLabel, buttonUrl } = req.payload || {};
+  if (!ANNOUNCE_ADMIN_IDS.length || !ANNOUNCE_ADMIN_IDS.includes(requestedBy)) {
+    return supabaseSync.failGatewayRequest(req.id, "requestedBy non autorisé");
+  }
+  if (!channelId || !content) return supabaseSync.failGatewayRequest(req.id, "channelId/content manquant");
+
+  const channel = await guild.channels.fetch(channelId).catch(() => null);
+  if (!channel?.isTextBased?.()) return supabaseSync.failGatewayRequest(req.id, "Salon introuvable");
+
+  const components =
+    buttonLabel && buttonUrl
+      ? [new ActionRowBuilder().addComponents(new ButtonBuilder().setLabel(buttonLabel).setURL(buttonUrl).setStyle(ButtonStyle.Link))]
+      : [];
+  const message = await channel.send({ content, components }).catch((err) => {
+    console.error("[passerelle] Envoi annonce :", err);
+    return null;
+  });
+  if (!message) return supabaseSync.failGatewayRequest(req.id, "Envoi impossible");
+  await supabaseSync.completeGatewayRequest(req.id, { messageId: message.id });
+}
+
 async function tick(guild) {
   for (const req of await supabaseSync.listPendingGatewayRequests("check_membership")) {
     await handleCheckMembership(guild, req).catch((err) => console.error("[passerelle] check_membership :", err));
   }
   for (const req of await supabaseSync.listPendingGatewayRequests("create_referral_invite")) {
     await handleCreateReferralInvite(guild, req).catch((err) => console.error("[passerelle] create_referral_invite :", err));
+  }
+  for (const req of await supabaseSync.listPendingGatewayRequests("post_announcement")) {
+    await handlePostAnnouncement(guild, req).catch((err) => console.error("[passerelle] post_announcement :", err));
   }
 }
 

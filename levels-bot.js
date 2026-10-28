@@ -547,7 +547,12 @@ function startLevelsBot(modBot) {
     ctx = { client, guild, devRoleId, verifiedRoleId, announceChannelId: process.env.LEVELS_ANNOUNCE_CHANNEL_ID || null };
 
     await ensureInfoMessage(guild, infoChannelId);
-    resyncAllRoles(guild).catch((err) => console.error("[niveaux] resyncAllRoles :", err));
+    // Attendu (pas fire-and-forget) avant le premier push Supabase : c'est ce
+    // qui liste tout le monde par REST et peuple guild.members.cache — sans
+    // l'attendre, le tout premier backfill partait avec un cache à moitié
+    // vide et l'annuaire du site affichait "Membre" sans pseudo/avatar pour
+    // quiconque le bot n'avait pas encore croisé depuis son démarrage.
+    await resyncAllRoles(guild).catch((err) => console.error("[niveaux] resyncAllRoles :", err));
     ensureLevel10Area(guild, [process.env.RECHERCHE_DEV_ROLE_ID, currentDevRoleId()]);
     ensureDevOnlyArea(guild, currentDevRoleId());
 
