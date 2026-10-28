@@ -17,9 +17,9 @@ const { ActionRowBuilder, ButtonBuilder, ButtonStyle } = require("discord.js");
 const supabaseSync = require("./supabase-sync");
 const repoFlexBot = require("./repo-flex-bot");
 const repoStoreBot = require("./repo-store-bot");
+const { getOrCreateReferralInvite } = require("./referral-helpers");
 
 const POLL_MS = 3000;
-const REFERRAL_CHANNEL_ID = process.env.REFERRAL_CHANNEL_ID || process.env.DISCORD_REFERRAL_CHANNEL_ID || null;
 // Même liste que le site pour "qui peut créer un giveaway" — réutilisée ici
 // car c'est la même personne qui doit pouvoir déclencher une annonce (déposée
 // directement dans Supabase, pas depuis une page du site pour l'instant).
@@ -36,23 +36,10 @@ async function handleCheckMembership(guild, req) {
 async function handleCreateReferralInvite(guild, req) {
   const inviterDiscordId = req.payload?.inviterDiscordId;
   if (!inviterDiscordId) return supabaseSync.failGatewayRequest(req.id, "inviterDiscordId manquant");
-  if (!REFERRAL_CHANNEL_ID) return supabaseSync.failGatewayRequest(req.id, "REFERRAL_CHANNEL_ID non configuré côté bot");
 
-  const existing = await supabaseSync.getExistingReferralInvite(inviterDiscordId);
-  if (existing) return supabaseSync.completeGatewayRequest(req.id, { url: existing.invite_url });
-
-  const channel = await guild.channels.fetch(REFERRAL_CHANNEL_ID).catch(() => null);
-  if (!channel?.isTextBased?.()) return supabaseSync.failGatewayRequest(req.id, "Salon de parrainage introuvable");
-
-  const invite = await channel.createInvite({ maxAge: 0, maxUses: 0, unique: true, reason: `Parrainage site — ${inviterDiscordId}` }).catch((err) => {
-    console.error("[passerelle] Création d'invitation :", err);
-    return null;
-  });
-  if (!invite) return supabaseSync.failGatewayRequest(req.id, "Création d'invitation Discord impossible");
-
-  const url = `https://discord.gg/${invite.code}`;
-  await supabaseSync.recordReferralInvite(invite.code, inviterDiscordId, url, REFERRAL_CHANNEL_ID);
-  await supabaseSync.completeGatewayRequest(req.id, { url });
+  const result = await getOrCreateReferralInvite(guild, inviterDiscordId);
+  if (result.error) return supabaseSync.failGatewayRequest(req.id, result.error);
+  await supabaseSync.completeGatewayRequest(req.id, { url: result.url });
 }
 
 async function handlePostAnnouncement(guild, req) {

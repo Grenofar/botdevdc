@@ -667,4 +667,11 @@ function startLevelsBot(modBot) {
   });
 }
 
-module.exports = { startLevelsBot, awardRepoPost, awardRankBonus, awardReferral };
+/** Lecture locale (pas de round-trip Supabase) pour l'annonce d'arrivée par parrainage. */
+function getUserSummary(userId) {
+  const u = state.users[userId];
+  if (!u) return { level: 0, xp: 0, repos: 0 };
+  return { level: levelFromXp(u.xp).level, xp: u.xp, repos: u.repos };
+}
+
+module.exports = { startLevelsBot, awardRepoPost, awardRankBonus, awardReferral, getUserSummary };

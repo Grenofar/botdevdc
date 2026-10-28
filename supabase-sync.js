@@ -342,6 +342,21 @@ async function upsertRepoStoreEntries(rows) {
   await replaceAll("repo_store_entries", rows);
 }
 
+/** Pour l'annonce d'arrivée par parrainage (stats du parrain). Ne jette jamais. */
+async function countReposByUser(discordId) {
+  return safely(
+    "count repos by user",
+    async () => {
+      const [flex, store] = await Promise.all([
+        client.from("repo_flex_entries").select("*", { count: "exact", head: true }).eq("discord_id", discordId),
+        client.from("repo_store_entries").select("*", { count: "exact", head: true }).eq("discord_id", discordId),
+      ]);
+      return { flex: flex.count || 0, store: store.count || 0 };
+    },
+    { flex: 0, store: 0 }
+  );
+}
+
 // --- Compteur live (page d'accueil) -------------------------------------------
 // Une seule ligne (id fixe), réutilise le calcul déjà fait par antiraid-bot.js
 // pour ses salons stats — pas de second fetch withPresences.
@@ -367,6 +382,7 @@ module.exports = {
   upsertLevels,
   upsertRepoFlexEntries,
   upsertRepoStoreEntries,
+  countReposByUser,
   upsertServerStats,
   logActivity,
   getExistingReferralInvite,
