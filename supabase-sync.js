@@ -319,22 +319,27 @@ async function insertAnnouncement(row) {
 
 // --- Aperçus publics repo-flex / repo-store (landing page) --------------------
 // Tables dédiées et structurées (pas bot_data_mirror, qui reste privé et peut
-// contenir des données sensibles d'autres bots) : upsert en masse à chaque
-// persistEntries() des bots concernés, clé = `key` (owner/repo en minuscules).
-async function upsertRepoFlexEntries(rows) {
-  if (!rows.length) return;
-  await safely("upsert repo_flex_entries", async () => {
-    const { error } = await client.from("repo_flex_entries").upsert(rows, { onConflict: "key" });
-    if (error) throw error;
+// contenir des données sensibles d'autres bots). Remplacement complet (delete
+// puis insert) à chaque persistEntries() des bots concernés — pas un simple
+// upsert : sinon un repo supprimé côté bot (voir deleteEntry) resterait
+// visible indéfiniment côté site, puisqu'un upsert n'efface jamais une ligne
+// absente du payload. `rows` est toujours le tableau COMPLET et à jour.
+async function replaceAll(table, rows) {
+  await safely(`replace ${table}`, async () => {
+    const { error: delErr } = await client.from(table).delete().not("key", "is", null);
+    if (delErr) throw delErr;
+    if (!rows.length) return;
+    const { error: insErr } = await client.from(table).insert(rows);
+    if (insErr) throw insErr;
   });
 }
 
+async function upsertRepoFlexEntries(rows) {
+  await replaceAll("repo_flex_entries", rows);
+}
+
 async function upsertRepoStoreEntries(rows) {
-  if (!rows.length) return;
-  await safely("upsert repo_store_entries", async () => {
-    const { error } = await client.from("repo_store_entries").upsert(rows, { onConflict: "key" });
-    if (error) throw error;
-  });
+  await replaceAll("repo_store_entries", rows);
 }
 
 // --- Compteur live (page d'accueil) -------------------------------------------

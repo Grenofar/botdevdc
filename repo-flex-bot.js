@@ -15,6 +15,12 @@ const { loadJSON, saveJSON } = require("./store");
 const { generateWithFallback, modelChain } = require("./gemini-models");
 const levels = require("./levels-bot");
 const supabaseSync = require("./supabase-sync");
+const siteDm = require("./site-dm");
+
+// Set par startRepoFlexBot() pour que deleteEntry() (appelée depuis
+// gateway-bot.js, suppression demandée depuis le site) puisse atteindre le
+// tableau `entries` fermé dans la closure de démarrage, sans le rendre global.
+let _deleteHandler = null;
 
 const STATE_FILE = "repoflex-state.json";
 const ENTRIES_FILE = "repoflex-entries.json";
@@ -166,6 +172,14 @@ function startRepoFlexBot(modBot) {
   // miroir existe ne remonteraient vers Supabase qu'au prochain (re-)flex —
   // même raison que le backfill de levels-bot.js.
   if (entries.length) persistEntries();
+
+  _deleteHandler = (key, requestedBy) => {
+    const idx = entries.findIndex((e) => e.key === key && e.userId === requestedBy);
+    if (idx === -1) return false;
+    entries.splice(idx, 1);
+    persistEntries();
+    return true;
+  };
 
   const lastAnalysisByUser = new Map(Object.entries(loadJSON(COOLDOWN_FILE, {})));
   function persistCooldown() {
@@ -542,6 +556,7 @@ function startRepoFlexBot(modBot) {
             if (wasNew) {
               xpGain += await levels.awardRepoPost(userId);
               supabaseSync.logActivity("repo_flex", { discordId: userId, repo: repo.full_name, url: repo.html_url, score }).catch(() => {});
+              siteDm.dmAboutSiteOnce(interaction.member).catch(() => {});
             }
             const top3After = sortEntries(entries).slice(0, 3);
             for (let i = 0; i < top3After.length; i++) {
@@ -599,4 +614,9 @@ function startRepoFlexBot(modBot) {
   // les modules ont attaché leurs listeners sur ce client partagé.
 }
 
-module.exports = { startRepoFlexBot };
+/** Supprime l'entrée `key` si elle appartient bien à `requestedBy`. Renvoie false sinon (jamais ne jette). */
+function deleteEntry(key, requestedBy) {
+  return _deleteHandler ? _deleteHandler(key, requestedBy) : false;
+}
+
+module.exports = { startRepoFlexBot, deleteEntry };

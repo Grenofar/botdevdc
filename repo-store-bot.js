@@ -16,6 +16,10 @@ const { requireAny, envAny } = require("./env-alias");
 const { loadJSON, saveJSON } = require("./store");
 const { generateWithFallback, modelChain } = require("./gemini-models");
 const supabaseSync = require("./supabase-sync");
+const siteDm = require("./site-dm");
+
+// Set par startRepoStoreBot() — même pattern que repo-flex-bot.js.
+let _deleteHandler = null;
 
 const STATE_FILE = "repostore-state.json";
 const ENTRIES_FILE = "repostore-entries.json";
@@ -128,6 +132,14 @@ function startRepoStoreBot(modBot) {
   }
   // Backfill au démarrage : même raison que levels-bot.js/repo-flex-bot.js.
   if (entries.length) persistEntries();
+
+  _deleteHandler = (key, requestedBy) => {
+    const idx = entries.findIndex((e) => e.key === key && e.userId === requestedBy);
+    if (idx === -1) return false;
+    entries.splice(idx, 1);
+    persistEntries();
+    return true;
+  };
 
   // Analyses IA par personne (horodatages), fenêtre glissante de 24 h.
   const usageByUser = new Map(Object.entries(loadJSON(USAGE_FILE, {})));
@@ -554,6 +566,7 @@ function startRepoStoreBot(modBot) {
             postedAt: Date.now(),
           });
           persistEntries();
+          siteDm.dmAboutSiteOnce(interaction.member).catch(() => {});
 
           await interaction.editReply(`✅ **${repo.full_name}** a été ajouté à la boutique : ${posted.url}\n${ai.summary}`);
         } finally {
@@ -576,4 +589,9 @@ function startRepoStoreBot(modBot) {
   // les modules ont attaché leurs listeners sur ce client partagé.
 }
 
-module.exports = { startRepoStoreBot };
+/** Supprime l'entrée `key` si elle appartient bien à `requestedBy`. Renvoie false sinon (jamais ne jette). */
+function deleteEntry(key, requestedBy) {
+  return _deleteHandler ? _deleteHandler(key, requestedBy) : false;
+}
+
+module.exports = { startRepoStoreBot, deleteEntry };

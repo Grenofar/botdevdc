@@ -15,6 +15,8 @@
 
 const { ActionRowBuilder, ButtonBuilder, ButtonStyle } = require("discord.js");
 const supabaseSync = require("./supabase-sync");
+const repoFlexBot = require("./repo-flex-bot");
+const repoStoreBot = require("./repo-store-bot");
 
 const POLL_MS = 3000;
 const REFERRAL_CHANNEL_ID = process.env.REFERRAL_CHANNEL_ID || process.env.DISCORD_REFERRAL_CHANNEL_ID || null;
@@ -67,12 +69,23 @@ async function handlePostAnnouncement(guild, req) {
     buttonLabel && buttonUrl
       ? [new ActionRowBuilder().addComponents(new ButtonBuilder().setLabel(buttonLabel).setURL(buttonUrl).setStyle(ButtonStyle.Link))]
       : [];
-  const message = await channel.send({ content, components }).catch((err) => {
+  const message = await channel.send({ content, components, allowedMentions: { parse: ["everyone"] } }).catch((err) => {
     console.error("[passerelle] Envoi annonce :", err);
     return null;
   });
   if (!message) return supabaseSync.failGatewayRequest(req.id, "Envoi impossible");
   await supabaseSync.completeGatewayRequest(req.id, { messageId: message.id });
+}
+
+async function handleDeleteRepo(req) {
+  const { kind, key, requestedBy } = req.payload || {};
+  if (!kind || !key || !requestedBy) return supabaseSync.failGatewayRequest(req.id, "kind/key/requestedBy manquant");
+  const bot = kind === "store" ? repoStoreBot : kind === "flex" ? repoFlexBot : null;
+  if (!bot) return supabaseSync.failGatewayRequest(req.id, "kind invalide");
+
+  const ok = bot.deleteEntry(key, requestedBy);
+  if (!ok) return supabaseSync.failGatewayRequest(req.id, "Repo introuvable ou pas le tien");
+  await supabaseSync.completeGatewayRequest(req.id, { deleted: true });
 }
 
 async function tick(guild) {
@@ -84,6 +97,9 @@ async function tick(guild) {
   }
   for (const req of await supabaseSync.listPendingGatewayRequests("post_announcement")) {
     await handlePostAnnouncement(guild, req).catch((err) => console.error("[passerelle] post_announcement :", err));
+  }
+  for (const req of await supabaseSync.listPendingGatewayRequests("delete_repo")) {
+    await handleDeleteRepo(req).catch((err) => console.error("[passerelle] delete_repo :", err));
   }
 }
 
