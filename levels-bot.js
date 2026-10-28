@@ -557,29 +557,30 @@ function startLevelsBot(modBot) {
     ensureDevOnlyArea(guild, currentDevRoleId());
 
     const syncAllToSupabase = () => {
-      // N'envoie que les membres ENCORE sur le serveur (guild.members.cache,
-      // peuplé en intégralité par resyncAllRoles() au démarrage et tenu à
-      // jour par les events gateway ensuite) — state.users garde l'XP de
-      // tout le monde à vie, y compris ceux qui sont partis, mais l'annuaire
-      // public du site ne doit afficher ni compter ces comptes fantômes.
-      // upsertLevels() remplace tout à chaque appel, donc quelqu'un qui part
+      // Part de TOUS les membres actuels (guild.members.cache, peuplé en
+      // intégralité par resyncAllRoles() au démarrage et tenu à jour par les
+      // events gateway ensuite), pas de state.users — quelqu'un qui n'a
+      // encore jamais parlé/été en vocal n'a pas d'entrée dans state.users
+      // mais doit quand même apparaître dans l'annuaire du site (Niveau 0).
+      // state.users garde l'XP de tout le monde à vie, y compris ceux partis
+      // depuis : upsertLevels() remplace tout à chaque appel, donc un départ
       // disparaît bien du site au tick suivant plutôt que d'y rester bloqué.
-      const rows = Object.entries(state.users)
-        .filter(([discord_id]) => guild.members.cache.has(discord_id))
-        .map(([discord_id, u]) => {
-          const member = guild.members.cache.get(discord_id);
-          return {
-            discord_id,
-            xp: u.xp,
-            msgs: u.msgs,
-            voice_min: u.voiceMin,
-            repos: u.repos,
-            rank_xp: u.rankXp,
-            level: levelFromXp(u.xp).level,
-            discord_username: member.user.username,
-            avatar_url: member.displayAvatarURL({ size: 128 }),
-          };
+      const rows = [];
+      for (const member of guild.members.cache.values()) {
+        if (member.user.bot) continue;
+        const u = state.users[member.id] || { xp: 0, msgs: 0, voiceMin: 0, repos: 0, rankXp: 0 };
+        rows.push({
+          discord_id: member.id,
+          xp: u.xp,
+          msgs: u.msgs,
+          voice_min: u.voiceMin,
+          repos: u.repos,
+          rank_xp: u.rankXp,
+          level: levelFromXp(u.xp).level,
+          discord_username: member.user.username,
+          avatar_url: member.displayAvatarURL({ size: 128 }),
         });
+      }
       return supabaseSync.upsertLevels(rows).catch((err) => console.error("[niveaux] Synchro Supabase :", err));
     };
     // Backfill au démarrage : sans ça, un compte dont l'XP n'a pas bougé
