@@ -1,3 +1,5 @@
 .env
 node_modules/
 data/
+# Dépôt Git séparé (Grenofar/sitedcdevfr), pas un sous-module de ce repo.
+sitedcdevfr/

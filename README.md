@@ -1,12 +1,20 @@
 # botdevdc
 
-Quatre bots Discord en Node.js (discord.js), lancés dans le **même process**
+Dix bots Discord en Node.js (discord.js), lancés dans le **même process**
 (un seul déploiement bot-hosting.net), pour une communauté de
-développeurs. **Seulement deux applications Discord** (deux tokens) : le
-bot **Bienvenue** a la sienne, et **Modération, Tickets et Anti-raid
-tournent tous sur le même compte Discord** (même `Client`) —
-`tickets-bot.js`/`antiraid-bot.js` s'attachent au `Client`
-créé par `moderation-bot.js` au lieu d'ouvrir chacun leur propre connexion :
+développeurs francophones, plus un site web compagnon
+([`sitedcdevfr/`](sitedcdevfr/), Next.js sur Vercel + Supabase). **Seulement
+deux applications Discord** (deux tokens) : le bot **Bienvenue** a la
+sienne, et **Modération + huit autres bots tournent tous sur le même
+compte Discord** (même `Client`) — chacun s'attache au `Client` créé par
+`moderation-bot.js` au lieu d'ouvrir sa propre connexion.
+
+> Cette section couvre la configuration/usage des 4 bots d'origine en
+> détail. Pour les bots plus récents (Événements, Repo-Flex, Repo-Store,
+> Rôle Dev, Niveaux, Rôles de langage, Radio AFK, Parrainage) et pour le
+> site, voir **[CLAUDE.md](CLAUDE.md)** — c'est la référence technique à
+> jour pour les dix, et la section "Variables d'environnement" ci-dessous
+> liste leurs variables pour que `.env.example` reste la source unique.
 
 - **`moderation-bot.js`** — modère automatiquement tout le serveur. Détection
   anti-scam/phishing par motifs (faux liens Nitro/Discord/Steam) **toujours
@@ -218,6 +226,37 @@ imposer à ta place :
 | `ANTIRAID_STATS_CATEGORY_ID` | non    | Anti-raid  | Catégorie existante pour les 2 salons stats — sans elle, le bot en crée une nouvelle |
 | `GEMINI_API_KEY`             | oui pour Tickets/Anti-raid ; optionnelle pour Mod | Mod + Anti-raid + Tickets | Clé API Google AI (Gemini) — sans elle, Modération perd la modération de ton (IA), garde l'anti-scam par règles |
 | `GEMINI_MODEL`               | non    | Mod + Anti-raid + Tickets | Force le même modèle partout (voir note ci-dessous) |
+| `EVENT_STAFF_CHANNEL_ID`     | oui    | Événements | Salon staff où poster le panneau "Créer un événement" |
+| `EVENT_CHANNEL_ID`           | oui    | Événements | Salon où annoncer l'événement créé |
+| `EVENT_TIMEZONE`             | non    | Événements | Fuseau horaire pour l'heure saisie (défaut `Europe/Paris`) |
+| `TICKET_DEV_ROLE_GIVER`      | oui    | Rôle Dev   | Salon du panneau "Devenir Dev" (vérification 100% IA) |
+| `GITHUB_TOKEN`               | non    | Rôle Dev, Repo-Flex, Repo-Store | Évite la limite GitHub de 60 req/h sans authentification |
+| `GEMINI_VISION_MODEL`        | non    | Rôle Dev   | Modèle utilisé pour juger une capture d'écran de code |
+| `DEV_ROLE`                   | non    | Rôle Dev, Niveaux | ID du rôle Dev — sinon créé automatiquement et republié ici |
+| `RECHERCHE_DEV_ROLE_ID`      | non    | Niveaux    | Rôle "Recherche de dev" du règlement — accès à la catégorie Niveau 10+ comme Dev |
+| `REPO_FLEX_TICKET`           | oui    | Repo-Flex  | Salon du panneau "Flex mon repo" |
+| `REPO_FLEX_CHANNEL`          | oui    | Repo-Flex  | Salon du classement Top 10 |
+| `REPO_FLEX_TOP_CHANNEL_ID`   | non    | Repo-Flex  | Sépare le classement du salon de dépôt si défini |
+| `REPO_STORE_TICKET`          | oui    | Repo-Store | Salon du panneau "Ajouter un repo" |
+| `REPO_STORE_FORUM_ID`        | non    | Repo-Store | Salon Forum cible — sinon un forum par défaut déjà présent est utilisé |
+| `LEVEL_CHANNEL`              | non    | Niveaux    | Salon du panneau d'explication + bouton "Récap" |
+| `LEVELS_ANNOUNCE_CHANNEL_ID` | non    | Niveaux    | Salon où annoncer les montées de niveau |
+| `LEVEL_MAX_ROLE`             | non    | Niveaux    | Niveau au-delà duquel le rôle "Niveau N" ne monte plus (défaut 30) |
+| `CHOIX_LANGUE_STAFF`         | non    | Rôles de langage | Salon du panneau self-service de rôles "langage" |
+| `AFK_VOICE_CHANNEL_ID`       | non    | Radio AFK  | Salon vocal où le bot diffuse en continu |
+| `AFK_MUSIC_CHANNEL_ID`       | non    | Radio AFK  | Salon texte du panneau de contrôle (volume, demandes) |
+| `AFK_AUDIO_DIR`              | non    | Radio AFK  | Dossier du catalogue local (défaut `audio/`) |
+| `AUDIUS_API_KEY`             | non    | Radio AFK  | Pour les demandes de morceaux (Audius) |
+| `FFMPEG_PATH`                | non    | Radio AFK  | Chemin vers un binaire ffmpeg (sinon `ffmpeg-static`) |
+| `REFERRAL_XP_REWARD`         | non    | Niveaux, Parrainage | XP versée au parrain (défaut 200) — doit matcher la variable du même nom côté site |
+| `SUPABASE_URL`               | non    | Niveaux, Parrainage | URL du projet Supabase — sans elle, pas de miroir pour le site (bots inchangés) |
+| `SUPABASE_SERVICE_ROLE_KEY`  | non    | Niveaux, Parrainage | Clé **service_role** (jamais la clé anon du site !) du même projet |
+
+⚠️ Toutes les variables ci-dessus pour les bots récents (Événements, Rôle
+Dev, Repo-Flex, Repo-Store, Niveaux, Rôles de langage, Radio AFK,
+Parrainage) sont détaillées dans [`.env.example`](.env.example) et dans
+[CLAUDE.md](CLAUDE.md) — `securiter-bot.js` existe dans le repo mais n'est
+**pas câblé** dans `index.js` actuellement, voir CLAUDE.md pour pourquoi.
 
 Si les variables d'un bot manquent, seul ce bot ne démarre pas (message
 clair dans les logs) — les autres continuent de fonctionner normalement.
@@ -285,6 +324,36 @@ du dépôt (`data/` n'y est pas, donc jamais concerné).
 Retourne dans l'onglet **Files** → icône **GitHub** → stratégie **"Merge"**
 → **Sync**, puis redémarre le serveur. Ce n'est pas automatique à chaque
 push — il faut recliquer sur Sync à chaque mise à jour.
+
+## Site (`sitedcdevfr/`) et base de données unique
+
+Site Next.js séparé (dépôt GitHub [`Grenofar/sitedcdevfr`](https://github.com/Grenofar/sitedcdevfr),
+déployé sur Vercel) : connexion via Discord (Supabase Auth), vérification
+d'âge (RGPD), niveau/XP, génération d'un lien de parrainage, soumission de
+repos sur repo-flex/repo-store. Les bots Discord restent la source de
+vérité pour tout ce qui touche Discord ; Supabase ne reçoit qu'un miroir
+de ce que le site doit lire/écrire. Détail complet : section "Le site" de
+[CLAUDE.md](CLAUDE.md).
+
+1. **Supabase** : projet `sqdnelplpydmqdrjbhtf` (org grenofar /
+   grokakala@proton.me, région eu-central-1). Applique
+   [`sitedcdevfr/supabase/migrations/0001_init_dcdevfr_site_schema.sql`](sitedcdevfr/supabase/migrations/0001_init_dcdevfr_site_schema.sql)
+   via le SQL Editor du dashboard (pas encore automatisé). Dans
+   **Authentication → Providers**, active **Discord** (Client ID/Secret de
+   l'application OAuth2 Discord — Developer Portal → OAuth2 → ajoute
+   `https://<ton-projet>.supabase.co/auth/v1/callback` comme Redirect URI).
+2. **Vercel** : projet relié au dépôt `sitedcdevfr`. Variables
+   d'environnement à renseigner (voir
+   [`sitedcdevfr/.env.example`](sitedcdevfr/.env.example)) :
+   `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`,
+   `SUPABASE_SERVICE_ROLE_KEY`, `DISCORD_BOT_TOKEN` (le même bot que
+   `MOD_DISCORD_TOKEN`), `DISCORD_GUILD_ID`, `DISCORD_REFERRAL_CHANNEL_ID`,
+   `NEXT_PUBLIC_DISCORD_INVITE_URL`. ⚠️ `SUPABASE_SERVICE_ROLE_KEY` et
+   `DISCORD_BOT_TOKEN` ne doivent **jamais** être préfixées `NEXT_PUBLIC_`.
+3. **Côté bots** (ce dépôt) : ajoute `SUPABASE_URL`/`SUPABASE_SERVICE_ROLE_KEY`
+   (voir tableau ci-dessus) pour que `levels-bot.js`/`referral-bot.js`
+   poussent leurs données vers Supabase — facultatif, les bots tournent
+   normalement sans.
 
 ## Utilisation
 

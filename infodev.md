@@ -22,6 +22,35 @@ ici on mets les idées, ce qui a été fais, quannd, et proposeition, genre ajou
   - Attribution automatique des rôles à l'arrivée (Auto-role).
 - [ ] **Système de Tickets :** Implémentation du bot de support pour l'équipe Staff (`# 🎫・ouvrir-un-ticket`).
 
+### 🌐 Phase 3 : 28/10 — Site web + parrainage + Niveau 10+
+- [x] Site `sitedcdevfr/` (Next.js/Vercel) : connexion Discord via Supabase
+      Auth, vérification d'âge RGPD (`SITE_MIN_AGE`, défaut 16 ans),
+      mentions légales/CGU/confidentialité, affichage niveau/XP, génération
+      de lien de parrainage, formulaires repo-flex/repo-store.
+- [x] Base de données unique : Supabase reste un **miroir** (niveaux,
+      parrainage, profils, soumissions site) ; les bots Discord restent la
+      source de vérité, `data/*.json` ne change pas. Décision prise pour
+      limiter le risque de régression sur modération/tickets/antiraid déjà
+      en prod — voir CLAUDE.md pour le détail.
+- [x] Système de parrainage : lien généré depuis le site = vraie invitation
+      Discord, `referral-bot.js` détecte qui l'a utilisé et verse
+      `REFERRAL_XP_REWARD` (défaut 200 XP) au parrain.
+- [x] Déblocage "Niveau 10+" : nouvelle catégorie accessible aux membres
+      niveau 10+, **et** aux rôles **Dev** et **Recherche de dev** du
+      règlement (accès indépendant du niveau pour ces deux rôles). Catégorie
+      séparée "Dev only" réservée au seul rôle Dev.
+- [ ] **À faire** : brancher le poller repo-flex/repo-store qui lit les
+      soumissions faites depuis le site (`site_submissions`) et rejoue la
+      vérification GitHub/Gemini — pas encore écrit, voir CLAUDE.md
+      ("Le site" → repo-flex/repo-store depuis le site).
+- [ ] **À faire** : appliquer la migration SQL Supabase (
+      `sitedcdevfr/supabase/migrations/0001_init_dcdevfr_site_schema.sql`)
+      — pas encore exécutée, l'outil de migration automatique n'est pas
+      autorisé dans cet environnement.
+- [ ] **Décision en attente** : `securiter-bot.js` existe dans le repo mais
+      n'est câblé nulle part (`index.js` ne le démarre pas) — le réactiver,
+      le supprimer, ou documenter un déploiement séparé ?
+
 ---
 
 ## 🤖 2. CONFIGURATION DES BOTS & MODULES

@@ -18,10 +18,13 @@ const {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
+  ChannelType,
   EmbedBuilder,
   Events,
   MessageFlags,
+  PermissionFlagsBits,
 } = require("discord.js");
+const supabaseSync = require("./supabase-sync");
 
 // --- Réglages -------------------------------------------------------------
 const DEFAULT_INFO_CHANNEL_ID = "1563283010789314591";
@@ -31,10 +34,20 @@ const MSG_COOLDOWN_MS = 60 * 1000;
 const VOICE_XP_PER_MIN = 6;
 const REPO_POST_XP = 150;
 const RANKING_BONUS_XP = [500, 300, 150]; // 1er, 2e, 3e du classement des repos
+const REFERRAL_XP_REWARD = Math.max(0, parseInt(process.env.REFERRAL_XP_REWARD, 10) || 200);
 const DEV_MULTIPLIER = 2;
 const MAX_ROLE_LEVEL = Math.max(1, parseInt(process.env.LEVEL_MAX_ROLE, 10) || 30); // au-delà, la personne garde le rôle du niveau max
 const SUMMARY_BUTTON_ID = "levels_summary";
 const CLOSE_BUTTON_ID = "levels_close";
+
+// Palier qui débloque la catégorie "Niveau 10+" (en plus des rôles Dev /
+// Recherche de dev, qui y ont accès indépendamment du niveau — cf. règlement).
+const LEVEL10_UNLOCK = 10;
+const LEVEL10_ROLE_NAME = "🔓 Niveau 10+";
+const LEVEL10_CATEGORY_NAME = "🔓 NIVEAU 10+";
+const LEVEL10_CHANNEL_NAME = "discussion-10";
+const DEV_ONLY_CATEGORY_NAME = "🛠️ DEV ONLY";
+const DEV_ONLY_CHANNEL_NAME = "discussion-dev";
 
 const DATA_DIR = path.join(__dirname, "data");
 const DATA_FILE = path.join(DATA_DIR, "levels.json");
@@ -42,7 +55,20 @@ const DATA_FILE = path.join(DATA_DIR, "levels.json");
 const TIER_COLORS = [0x95a5a6, 0x2ecc71, 0x3498db, 0x9b59b6, 0xe67e22, 0xf1c40f];
 
 // --- État (persisté sur disque, écriture atomique, ne jette jamais) ----------
-let state = { users: {}, roles: {}, infoMessageId: null };
+// level10RoleId/level10CategoryId/etc. restent HORS de `roles` (qui ne doit
+// contenir que les rôles "Niveau N" par palier) : syncLevelRole traite tout
+// id présent dans `roles` comme un rôle de palier à retirer en cas de montée
+// de niveau, et retirerait donc le déblocage "Niveau 10+" à chaque level up.
+let state = {
+  users: {},
+  roles: {},
+  infoMessageId: null,
+  level10RoleId: null,
+  level10CategoryId: null,
+  level10ChannelId: null,
+  devOnlyCategoryId: null,
+  devOnlyChannelId: null,
+};
 let dirty = false;
 
 function loadState() {
@@ -52,6 +78,11 @@ function loadState() {
       users: p.users || {},
       roles: p.roles || {},
       infoMessageId: p.infoMessageId || null,
+      level10RoleId: p.level10RoleId || null,
+      level10CategoryId: p.level10CategoryId || null,
+      level10ChannelId: p.level10ChannelId || null,
+      devOnlyCategoryId: p.devOnlyCategoryId || null,
+      devOnlyChannelId: p.devOnlyChannelId || null,
     };
   } catch (err) {
     if (err.code !== "ENOENT") console.error("[niveaux] Lecture de data/levels.json impossible :", err);
@@ -164,7 +195,11 @@ async function resyncAllRoles(guild) {
       continue;
     }
     const u = state.users[member.id];
-    const level = Math.min(u ? levelFromXp(u.xp).level : 0, MAX_ROLE_LEVEL);
+    const rawLevel = u ? levelFromXp(u.xp).level : 0;
+    const level = Math.min(rawLevel, MAX_ROLE_LEVEL);
+    if (rawLevel >= LEVEL10_UNLOCK) {
+      await grantLevel10Unlock(member).catch((err) => console.error(`[niveaux] Déblocage niveau 10 (resync) pour ${member.id} :`, err));
+    }
     const expected = state.roles[level];
     if (expected && member.roles.cache.has(expected)) {
       stats.ok++;
@@ -182,6 +217,102 @@ async function resyncAllRoles(guild) {
     `[niveaux] Resync : ${stats.total} comptes — ${stats.nonMembres} pas encore Membre, ` +
       `${stats.ok} déjà bons, ${stats.corriges} corrigés, ${stats.erreurs} erreurs.`
   );
+}
+
+// --- Déblocage "Niveau 10+" (+ salon "Dev only") --------------------------------
+// Rôle permanent : une fois obtenu il n'est jamais retiré, contrairement aux
+// rôles "Niveau N" qui, eux, changent à chaque palier (voir syncLevelRole).
+async function ensureLevel10Role(guild) {
+  const known = state.level10RoleId && guild.roles.cache.get(state.level10RoleId);
+  if (known) return known;
+  const role = await guild.roles.create({
+    name: LEVEL10_ROLE_NAME,
+    color: 0xf1c40f,
+    reason: "Déblocage niveau 10",
+  });
+  state.level10RoleId = role.id;
+  saveState();
+  return role;
+}
+
+async function grantLevel10Unlock(member) {
+  const role = await ensureLevel10Role(member.guild);
+  if (!member.roles.cache.has(role.id)) {
+    await member.roles.add(role, "Niveau 10 atteint");
+  }
+}
+
+function norm(name) {
+  return name
+    .normalize("NFKD")
+    .replace(/[̀-ͯ]/g, "")
+    .replace(/[^a-z0-9]/gi, "")
+    .toLowerCase();
+}
+
+// Catégorie créée de toutes pièces (pas de retrofit sur une catégorie existante,
+// donc pas besoin du merge bit-à-bit que fait moderation-bot.js pour ses salons
+// vocaux temporaires) : on pose directement les overwrites qu'on veut.
+async function ensureRestrictedArea({ guild, categoryName, channelName, storedCategoryKey, storedChannelKey, roleIds }) {
+  if (!roleIds.length) return;
+
+  let category = state[storedCategoryKey] && guild.channels.cache.get(state[storedCategoryKey]);
+  if (!category) category = guild.channels.cache.find((c) => c.type === ChannelType.GuildCategory && norm(c.name) === norm(categoryName));
+  if (!category) {
+    category = await guild.channels.create({ name: categoryName, type: ChannelType.GuildCategory });
+  }
+  if (state[storedCategoryKey] !== category.id) {
+    state[storedCategoryKey] = category.id;
+    saveState();
+  }
+
+  const overwrites = [
+    { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
+    ...roleIds.map((id) => ({ id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages] })),
+  ];
+  await category.permissionOverwrites.set(overwrites, "Accès restreint (niveau/role)");
+
+  let channel = state[storedChannelKey] && guild.channels.cache.get(state[storedChannelKey]);
+  if (!channel) channel = category.children?.cache?.find((c) => norm(c.name) === norm(channelName));
+  if (!channel) {
+    channel = await guild.channels.create({ name: channelName, type: ChannelType.GuildText, parent: category.id });
+  } else if (channel.parentId !== category.id) {
+    await channel.setParent(category.id, { lockPermissions: false });
+  }
+  await channel.permissionOverwrites.set(overwrites, "Accès restreint (niveau/role)");
+  if (state[storedChannelKey] !== channel.id) {
+    state[storedChannelKey] = channel.id;
+    saveState();
+  }
+}
+
+/** Niveau 10+ : accessible aussi aux rôles Dev et Recherche de dev (voir règlement), pas seulement par le niveau. */
+async function ensureLevel10Area(guild, extraRoleIds) {
+  const roleIds = [state.level10RoleId, ...extraRoleIds].filter(Boolean);
+  await ensureRestrictedArea({
+    guild,
+    categoryName: LEVEL10_CATEGORY_NAME,
+    channelName: LEVEL10_CHANNEL_NAME,
+    storedCategoryKey: "level10CategoryId",
+    storedChannelKey: "level10ChannelId",
+    roleIds,
+  }).catch((err) => console.error("[niveaux] Catégorie Niveau 10+ :", err));
+}
+
+/** Dev only : réservé au rôle Dev (DEV_ROLE), pas à Recherche de dev ni au niveau. */
+async function ensureDevOnlyArea(guild, devRoleId) {
+  if (!devRoleId) {
+    console.log("[niveaux] DEV_ROLE absent — salon Dev only non créé pour l'instant.");
+    return;
+  }
+  await ensureRestrictedArea({
+    guild,
+    categoryName: DEV_ONLY_CATEGORY_NAME,
+    channelName: DEV_ONLY_CHANNEL_NAME,
+    storedCategoryKey: "devOnlyCategoryId",
+    storedChannelKey: "devOnlyChannelId",
+    roleIds: [devRoleId],
+  }).catch((err) => console.error("[niveaux] Catégorie Dev only :", err));
 }
 
 // --- Attribution d'XP ----------------------------------------------------------
@@ -202,6 +333,9 @@ async function addXp(member, baseXp, onCounted) {
       await syncLevelRole(member, after);
     } catch (err) {
       console.error(`[niveaux] Rôle de niveau impossible pour ${member.id} :`, err);
+    }
+    if (after >= LEVEL10_UNLOCK && before < LEVEL10_UNLOCK) {
+      await grantLevel10Unlock(member).catch((err) => console.error(`[niveaux] Déblocage niveau 10 impossible pour ${member.id} :`, err));
     }
     announceLevelUp(member, after).catch(() => {});
   }
@@ -246,6 +380,13 @@ async function awardRankBonus(userId, position) {
   return addXp(member, base, (u, gain) => {
     u.rankXp += gain;
   });
+}
+
+/** À appeler par referral-bot.js quand un nouveau membre rejoint via un lien de parrainage. */
+async function awardReferral(inviterUserId) {
+  const member = await memberById(inviterUserId);
+  if (!member) return 0;
+  return addXp(member, REFERRAL_XP_REWARD, () => {});
 }
 
 // --- XP vocal ---------------------------------------------------------------------
@@ -404,9 +545,24 @@ function startLevelsBot(modBot) {
 
     await ensureInfoMessage(guild, infoChannelId);
     resyncAllRoles(guild).catch((err) => console.error("[niveaux] resyncAllRoles :", err));
+    ensureLevel10Area(guild, [process.env.RECHERCHE_DEV_ROLE_ID, currentDevRoleId()]);
+    ensureDevOnlyArea(guild, currentDevRoleId());
 
     setInterval(() => voiceTick(guild).catch((err) => console.error("[niveaux] Tick vocal :", err)), 60 * 1000);
-    setInterval(() => dirty && saveState(), 30 * 1000);
+    setInterval(() => {
+      if (!dirty) return;
+      saveState();
+      const rows = Object.entries(state.users).map(([discord_id, u]) => ({
+        discord_id,
+        xp: u.xp,
+        msgs: u.msgs,
+        voice_min: u.voiceMin,
+        repos: u.repos,
+        rank_xp: u.rankXp,
+        level: levelFromXp(u.xp).level,
+      }));
+      supabaseSync.upsertLevels(rows).catch((err) => console.error("[niveaux] Synchro Supabase :", err));
+    }, 30 * 1000);
     console.log("[niveaux] Système de niveaux démarré.");
   });
 
@@ -484,4 +640,4 @@ function startLevelsBot(modBot) {
   });
 }
 
-module.exports = { startLevelsBot, awardRepoPost, awardRankBonus };
+module.exports = { startLevelsBot, awardRepoPost, awardRankBonus, awardReferral };

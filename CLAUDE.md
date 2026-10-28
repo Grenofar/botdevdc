@@ -2,77 +2,351 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+> Ce fichier est la **seule** référence technique à jour. `CLAUDEV2.md` et `infodev.md`
+> sont désormais des journaux/historique (cahier des charges, idées, dates) — tout ce qui
+> est "comment ça marche aujourd'hui" vit ici, pour éviter que les deux dérivent comme
+> avant (CLAUDE.md décrivait 4 bots, CLAUDEV2.md 5, alors que 10 tournent réellement).
+
 ## What this is
 
-Four independent Discord bots that all run inside **one Node.js process** for a developer community server. This isn't a design choice for its own sake — it's a hosting constraint: the target deployment (bot-hosting.net free tier) gives one process/deployment slot, so every bot has to share it. `index.js` only `require()`s and starts a bot whose main token env var is actually set — each `startXBot()` already checked this internally via `requireEnv()`, but gating at the top level too means an unconfigured bot never even gets its module loaded or a `Client` constructed, which matters more on a 256MB free-tier box than it would elsewhere.
+**Onze bots/modules** Discord qui tournent dans **un seul process Node.js** (`index.js`) pour
+un serveur communautaire de développeurs francophones, plus un **site web** (`sitedcdevfr/`,
+Next.js sur Vercel + Supabase) qui lit/écrit une partie de ces données. Un seul process pour
+les bots est une contrainte d'hébergement (bot-hosting.net free tier = un seul
+process/déploiement), pas un choix de design. `index.js` ne `require()` un bot que si son
+token/variable principale est réellement défini.
 
-**Two Discord applications/tokens cover these four bots, not four**: `tickets-bot.js` and `antiraid-bot.js` have no application or `Client` of their own — each one's `startXBot(modBot)` takes the object `startModerationBot()` returns (`{ applyStrike, client, discordToken }`) and attaches its own `.once("clientReady", …)`/`.on("messageCreate"/"interactionCreate"/"voiceStateUpdate"/"guildMemberAdd"/…, …)` listeners onto that *same* `client`, rather than opening a second gateway connection under a second token. Only `welcome-bot.js` still has its own application. This works because `EventEmitter` happily carries multiple independent listeners per event — each module's handlers run once per event, same as if they were in separate processes, as long as their `customId`/channel-ID checks don't overlap (namespaced `mod_*` / `tickets_*` / unprefixed-but-distinct antiraid IDs, so they don't). The one thing that has to stay true for this to work: `client.login()` must not be called until *both* modules have finished attaching listeners, so `startModerationBot()` deliberately does not call it — `index.js` does, via `modBot.client.login(modBot.discordToken)`, only after passing `modBot` into `startTicketsBot()`/`startAntiRaidBot()`. If `MOD_DISCORD_TOKEN` is unset, `modBot` is `null` and neither of the other two ever gets a client to attach to, regardless of their own env vars being set. Because they share one `Client`, `moderation-bot.js`'s intents are the *union* of what all three need: `Guilds`, `GuildMessages`, `MessageContent`, `GuildVoiceStates`, `GuildMembers` + `GuildPresences` (antiraid's privileged intents — both must be toggled on in the Modération application's Developer Portal page, not just requested in code).
+**Deux applications/tokens Discord couvrent dix de ces bots** : `moderation-bot.js` ouvre
+un `Client` (token `MOD_DISCORD_TOKEN`) et HUIT autres modules s'attachent à ce MÊME `Client`
+au lieu d'ouvrir chacun leur propre connexion :
+`tickets-bot.js`, `antiraid-bot.js`, `events-bot.js`, `repo-flex-bot.js`, `dev-role-bot.js`,
+`repo-store-bot.js`, `levels-bot.js`, `lang-roles-bot.js`, `afk-radio-bot.js`, `referral-bot.js`.
+Chacun de ces `startXBot(modBot)` reçoit l'objet que `startModerationBot()` renvoie
+(`{ applyStrike, client, discordToken }`, plus les exports propres à `levels-bot.js` —
+`awardRepoPost`/`awardRankBonus`/`awardReferral` — importés directement par les modules qui en
+ont besoin) et attache ses propres listeners dessus. Ça marche parce qu'`EventEmitter`
+porte sans problème plusieurs listeners indépendants par événement, tant que les
+`customId`/IDs de salon de chaque module ne se chevauchent pas (préfixes `mod_*` / `tickets_*`
+/ `levels_*`, etc.). La seule règle à respecter : `client.login()` ne doit être appelé
+qu'une fois TOUS les modules attachés — `startModerationBot()` ne l'appelle donc jamais,
+c'est `index.js` qui le fait (`modBot.client.login(modBot.discordToken)`) après avoir
+`require()`-é les neuf autres. Si `MOD_DISCORD_TOKEN` est absent, `modBot` est `null` et
+aucun des neuf autres ne démarre, même si leurs propres variables sont définies. Parce
+qu'ils partagent un `Client`, les intents de `moderation-bot.js` sont l'union de ce dont
+TOUS ont besoin : `Guilds`, `GuildMessages`, `MessageContent`, `GuildVoiceStates`,
+`GuildMembers`, `GuildPresences` (privilégié, pour l'anti-raid — à activer dans le Developer
+Portal de l'application "Modération", pas seulement dans le code).
 
-There used to be a `chat-bot.js` sharing this same `Client` too (Gemini-backed chat + DM support, hence `DirectMessages` intent and `partials: [Partials.Channel, Partials.Message]` on `moderation-bot.js`'s `Client`) — removed per product decision (no AI in the general dev-discussion channel), along with `gemini.js`'s `ask()`/`CHAT_SYSTEM_PROMPT` which only it called.
+**`welcome-bot.js`** a sa propre application/token (`WELCOME_DISCORD_TOKEN`) et appelle
+`.login()` lui-même.
 
-- `moderation-bot.js` — `GEMINI_API_KEY` is optional here, unlike every other AI bot: without it the bot still starts and logs a warning, but `gemini` stays `null` and the tone-moderation branch in `messageCreate` short-circuits before calling it — only the regex-based anti-scam/phishing check (which never touches Gemini) stays active. With the key, Gemini classifies every message server-wide; warn on 1st and 2nd violation, ban on 3rd (`BAN_THRESHOLD = 3`). Needs `Administrator` (must see every channel, including private ones). All of this lives in `moderateMessage()`, called from both `messageCreate` and `messageUpdate` (edited messages are re-checked only when `content` actually changed — Discord also fires `messageUpdate` for link-embed unfurls — and only for messages still in discord.js's cache, since the shared `Client` deliberately has no `Partials`). `moderateMessage()` also runs `findDangerousAttachment()` *before* the empty-content check (a file sent alone has no text): dangerous last-extension (`DANGEROUS_EXTENSIONS`; .js/.py/.sh/.ps1 deliberately excluded, this is a dev server), a valid PE header under any extension, the "This program cannot be run in DOS mode" stub appended inside a non-text file, or a ZIP whose central directory lists a dangerous extension. Files over `MAX_SCAN_BYTES` (8 MB, 256 MB RAM host) get the extension check only. Consequence goes through `strikeAndNotify()` → `applyStrike()` (same counter, 3rd = ban), nobody exempt. Exports `applyStrike()` (via `startModerationBot()`'s return value) so other bots can post to the *same* strike counter — `tickets-bot.js` (AI-ticket abuse) calls into it instead of tracking its own bans. `/ban-liste` and `/deban <id>` list/reverse bans (`/deban` also resets that user's strike count, otherwise the next minor violation would instantly re-ban them at the already-met threshold). Phishing/scam links are matched by a hardcoded regex list (`PHISHING_PATTERNS`), checked *before* the Gemini call — deliberately rule-based, not AI-judged, and bypasses the strike counter entirely (unlike tone moderation, a compromised-account link isn't a "first mistake" to warn about). Consequence is configurable: with `MOD_QUARANTINE_ROLE_ID` set, it's a role-swap quarantine (reversible via `/quarantaine-lever`, reusing `WELCOME_VERIFIED_ROLE_ID`/`TICKETS_STAFF_ROLE_ID` from other bots' config rather than duplicating those IDs under new names) instead of the fallback instant ban.
+**`securiter-bot.js`** existe dans le repo, documente sa propre application
+(`SECURE_DISCORD_TOKEN`) et son propre `Client`, mais **n'est câblé nulle part** :
+`index.js` ne le `require()` pas, aucun autre fichier ne le fait, et il n'y a ni second
+entry point ni doc de déploiement séparé pour lui. C'est soit du code mort d'un plan
+abandonné, soit un bot pensé pour un déploiement bot-hosting.net séparé qui n'a jamais été
+créé. **Décision à prendre** : le câbler dans `index.js` (il devra alors tourner comme
+`welcome-bot.js`, avec son propre token et son propre `.login()`), le supprimer, ou
+documenter explicitement un second déploiement. Tant que cette décision n'est pas prise,
+toute sa section ci-dessous décrit du code qui existe mais ne tourne pas.
 
-`doBan()`/`doBanList()`/`doDeban()`/`doLiftQuarantine()` are the actual logic behind `/ban`, `/ban-liste`, `/deban` and `/quarantaine-lever` — factored out so the optional `MOD_PANEL_CHANNEL_ID` button panel (`buildModerationPanel()`, posted once and re-found like every other standing message in this codebase) calls the exact same functions instead of a second copy that could drift from the slash commands. The panel's buttons still re-check the same permission (`hasPerm()`) independently of the slash command path, since a button click is its own interaction with no inherited authorization from whoever posted the panel. `doBan()` is a direct staff decision — it calls `guild.members.ban()` straight away and deliberately does **not** go through `applyStrike()`/the warning counter, unlike every automated consequence elsewhere in this bot. `/ban` and `/deban` both need free text or a direct target with no pre-existing relationship to the guild (a banned user isn't a member), so `/ban`'s button-equivalent uses a `UserSelectMenuBuilder` (the target is still a guild member at ban time) while `/deban`'s opens a `ModalBuilder` for the ID instead (the target is already gone); `/quarantaine-lever` needs a guild member too, so it's also a `UserSelectMenuBuilder`, no modal needed.
+There used to be a `chat-bot.js` sharing this same `Client` too (Gemini-backed chat + DM
+support) — removed per product decision (no AI in the general dev-discussion channel).
 
-If `MOD_VOICE_HUB_CHANNEL_ID` is set, this bot also runs a join-to-create voice hub via `voiceStateUpdate` (needs the non-privileged `GuildVoiceStates` intent): joining that channel creates a personal voice channel in the same parent category and moves the member into it, granting *that specific user* a permission overwrite of `ManageChannels` + `MoveMembers` + `SetVoiceChannelStatus` on *that specific channel*, with `@everyone` explicitly denied `SetVoiceChannelStatus` there (Discord otherwise lets anyone connected to a voice channel set its status natively — without this explicit deny, "only the owner" wouldn't hold for that one action even though it already held for rename/kick via the narrower native overwrite). A control panel (`buildTempVoicePanel()`) is also posted directly in the channel's own built-in text chat (`BaseGuildVoiceChannel` is text-based in discord.js) with Renommer/Kick/Statut buttons — `isTempVoiceOwner()` (`tempVoiceOwners.get(channelId) === userId`) is re-checked independently in every button, modal-submit and select-menu handler for these, not just at the initial button click, since each is its own interaction. Rename and status use a `ModalBuilder` text input (`channel.setName()`, and a raw `client.rest.put(Routes.channelVoiceStatus(channelId), { body: { status } })` since discord.js has no wrapped method yet for this relatively new Discord API endpoint); kick builds a `StringSelectMenuBuilder` from `channel.members` (live voice occupancy) excluding the owner, then calls `member.voice.disconnect()` on whoever is picked. `tempVoiceOwners` (channelId → ownerId) is in-memory only, not persisted — these channels are inherently ephemeral, and a bot restart while one exists just orphans it (no auto-delete for that one specific channel) rather than being worth persisting for. Cleanup (`scheduleTempVoiceCleanup`) always re-fetches the channel's live member count ~15s after it was last left, rather than trusting the count at the moment someone left, so a channel someone rejoins during that window survives.
+### Les bots sur le Client partagé
 
-A channel created with explicit `permissionOverwrites` does **not** stay "synced" to its parent category at the API level the way a channel created by hand in the Discord client does — `categorySyncedOverwrites(category, extraOverwrites)` reads *every* overwrite already on the category (not just one known role) and merges this bot's own additions on top bit-by-bit via `PermissionsBitField.add()`/`.remove()`, rather than replacing a role's entry outright. This matters beyond just "Membre keeps its access": if the category allows `UseVAD` (voice activity, i.e. not push-to-talk) for some role, a channel created with only `{ id: everyone, deny: [SetVoiceChannelStatus] }` and nothing else would silently leave `UseVAD` unresolved on the new channel instead of inheriting the category's allow — the bit-level merge is what prevents one narrow deny from accidentally wiping out everything else a role already had.
+- **`moderation-bot.js`** — `GEMINI_API_KEY` optionnelle ici (unique parmi les bots IA) :
+  sans elle, seule la détection anti-scam/phishing par règles tourne (pas de modération de
+  ton). Avec la clé, Gemini classe chaque message ; avertit aux 1er/2e écarts, bannit au
+  3e (`BAN_THRESHOLD = 3`). Nécessite `Administrator`. `findDangerousAttachment()` détecte
+  les pièces jointes dangereuses (extension, en-tête PE, stub DOS, ZIP piégé) avant même le
+  check de contenu vide. Exporte `applyStrike()` pour que tickets-bot (abus IA) alimente le
+  même compteur. `/ban-liste` et `/deban <id>` listent/annulent (`/deban` remet aussi le
+  compteur à zéro). Les liens phishing (`PHISHING_PATTERNS`, regex) sont vérifiés AVANT
+  Gemini et contournent le compteur d'avertissements (pas un "premier faux pas"). Avec
+  `MOD_QUARANTINE_ROLE_ID`, la conséquence devient une quarantaine réversible
+  (`/quarantaine-lever`) plutôt qu'un ban direct. `doBan()`/`doBanList()`/`doDeban()`/
+  `doLiftQuarantine()` sont partagées entre les commandes slash et le panneau optionnel
+  (`MOD_PANEL_CHANNEL_ID`), qui re-vérifie `hasPerm()` indépendamment à chaque clic. `doBan()`
+  ne passe jamais par `applyStrike()` (décision directe du staff). Avec
+  `MOD_VOICE_HUB_CHANNEL_ID`, gère aussi un hub vocal "join-to-create" avec permissions
+  propriétaire (`ManageChannels`+`MoveMembers`+`SetVoiceChannelStatus`) et nettoyage différé
+  (~15s après que le salon soit vide). `categorySyncedOverwrites()` fusionne bit-à-bit les
+  permissions déjà présentes sur la catégorie parente plutôt que de les remplacer. Si
+  `GEMINI_API_KEY` est définie, un renommage/statut de salon vocal temporaire passe par
+  `gemini.moderateChannelLabel()` — rejeté avec raison plutôt qu'appliqué-puis-signalé, mais
+  fail-*open* comme `moderate()`.
 
-If `GEMINI_API_KEY` is set, a rename or status change on a temp voice channel is checked with `gemini.moderateChannelLabel()` before being applied — rejected (with the AI's reason shown to the owner) rather than applied-then-reported, unlike every other AI check in this codebase which acts after the fact. This one fails *open* like `moderate()` (an unparseable/failed response lets the change through) since blocking a harmless rename on a flaky classification is worse than occasionally missing a bad one.
-- `tickets-bot.js` — rewritten around an AI-first triage flow instead of a manual AI/human choice: the "Prendre un ticket" button opens a `ChannelType.PrivateThread` directly in the panel channel (not a DM, not a dedicated private channel) and `intakeByThread` (in-memory, not persisted — an intake lost on restart is an acceptable gap, unlike the queue below) tracks the conversation. Each user message calls `gemini.analyzeTicketIntake(history)`, a structured multi-turn JSON exchange: `done: false` means the AI is still asking questions (its `reply` is posted as the next question, nothing else happens), `done: true` carries `summary`/`severity` (1–5)/`isMisuse`/`needsAdmin`/`preferredMode`. A thrown/unparseable Gemini response is deliberately **not** caught the way `moderate()` fails open — `analyzeTicketIntake()` always throws on failure, and the `messageCreate` handler's catch synthesizes a `done: true, needsAdmin: true` verdict instead, escalating straight to the human queue rather than leaving the person stuck mid-conversation on a Gemini outage/quota exhaustion. `isMisuse` triggers a `modBot.applyStrike()` call and closes the thread; `!needsAdmin` just closes it (archived, not deleted, as a lightweight log); otherwise the ticket becomes a `queueEntries` record (persisted in `data/tickets-queue.json`, unlike the intake map) and the thread is archived.
+- **`tickets-bot.js`** — Triage IA-first : bouton "Prendre un ticket" ouvre un
+  `PrivateThread` ; `intakeByThread` (mémoire, non persisté) suit la conversation ;
+  `gemini.analyzeTicketIntake(history)` renvoie `done:false` (question suivante postée) ou
+  `done:true` (`summary`/`severity` 1-5/`isMisuse`/`needsAdmin`/`preferredMode`). Contrairement
+  à `moderate()`, un échec Gemini ici **jette** (ne fail pas open) — le handler l'attrape et
+  synthétise `done:true, needsAdmin:true` pour escalader plutôt que laisser la conversation
+  bloquée. `isMisuse` → strike + fermeture ; sinon `queueEntries` persistée
+  (`data/tickets-queue.json`) + thread archivé. `cooldownByUser`
+  (`data/tickets-cooldown.json`) = 1 ticket/personne/3 jours, horodaté à la CRÉATION du
+  thread. La file (`TICKETS_STAFF_CHANNEL_ID`) trie par sévérité CROISSANTE (5 en bas —
+  demande explicite). Planification 100% par composants chaînés
+  (`RDV_PICK_ID`→`RDV_DAY_PREFIX`→`RDV_HOUR_PREFIX`), jamais de commande slash ; les options
+  sont calculées à chaque rendu par rapport à `Date.now()`. `checkSchedule()` (toutes les
+  minutes, contre la file persistée) crée le salon de RDV en retard et détecte les no-show
+  (≥10 min sans signe) ; "montrer sa présence" est détecté immédiatement
+  (`voiceStateUpdate`/`messageCreate`), le tick minute ne gère que le timeout.
 
-  `cooldownByUser` (`data/tickets-cooldown.json`) enforces one ticket per user per 3 days, stamped the moment the thread is created (not on resolution) — bounding Gemini usage per person regardless of how the ticket turns out is the point, not just regardless of outcome.
+- **`antiraid-bot.js`** — Détecte les rafales d'arrivées, réagit avec les primitives
+  natives Discord (niveau de vérif, pause invites/DM via `setIncidentActions`,
+  timeout/kick). `/raid-status`, `/lockdown`, `/unlock`, `/signaler-vocal [raison]` (ouvert à
+  tous, signale le salon vocal du CALLEUR à `ANTIRAID_ALERT_CHANNEL_ID` — alternative
+  délibérée à la modération de contenu vocal, écartée pour raisons légales/techniques).
+  Maintient 2 salons vocaux stats (membres/connectés, bots exclus) via
+  `ensureStatsChannels()` — `GuildPresences` nécessaire. Événementiel
+  (`guildMemberAdd`/`guildMemberRemove`/`presenceUpdate` filtré aux transitions
+  online↔offline), rename immédiat si cooldown ≥6 min écoulé sinon planifié une fois ; pas de
+  debounce (lit toujours l'état live). Filet de sécurité toutes les 30 min. Bannit aussi
+  instantanément tout bot hors `ANTIRAID_ALLOWED_BOT_IDS` — allowlist fail-*open* (vide =
+  protection inactive) pour ne pas se auto-bannir au premier déploiement.
 
-  The queue display in `TICKETS_STAFF_CHANNEL_ID` (`buildQueueMessage()`, edited in place like every other standing message in this codebase) sorts ascending by severity so severity 5 ends up at the *bottom* — a deliberate inversion of the intuitive "most important first" ordering, because that's literally what was asked for. Scheduling a queued ticket is 100% component-driven (`RDV_PICK_ID` → `RDV_DAY_PREFIX:<ticketId>` → `RDV_HOUR_PREFIX:<ticketId>:<dayISO>`, three chained `StringSelectMenuBuilder`s), never a slash command — `buildDayOptions()`/`buildHourOptions()` compute their options relative to `Date.now()` *at render time*, so "the hour list reflects what's actually upcoming" falls out of being rebuilt fresh on every interaction rather than needing a cron job to edit a stale list. `isStaff()` gates every one of these on `TICKETS_STAFF_ROLE_ID` membership, not a Discord permission bit — matches "accessible to anyone who's staff" rather than "accessible to anyone with Manage Server".
+- **`events-bot.js`** — Panneau staff-only (`ManageEvents` ou `TICKETS_STAFF_ROLE_ID`,
+  bouton+modale) qui crée un événement planifié Discord + poste une annonce. Parseur
+  `JJ/MM/AAAA HH:MM` maison converti en UTC via un décalage de fuseau dérivé d'
+  `Intl.DateTimeFormat` (gère le changement d'heure en corrigeant une fois après une
+  première estimation), pas de librairie de dates. Aucune persistance des événements créés
+  (Discord s'en charge), seul l'ID du message panneau est sauvegardé.
 
-  `checkSchedule()` runs every minute against the persisted queue (same "survives a restart" reasoning as `closeExpiredAiTickets()` in the old design): past-due `scheduledAt` with no `meetingChannelId` yet creates the voice-or-text meeting channel (`createMeetingChannel()`, permission-gated to the ticket owner + staff role only) and sets `awaitingJoinSince`; entries where that's been set for ≥10 minutes with still no sign of the person get cancelled (`cancelMissedAppointment()`: delete the channel, DM them, strike via `modBot`). "Showing up" itself is detected *immediately* by dedicated listeners rather than waiting for the next minute tick — `voiceStateUpdate` for voice meetings, a check inside the main `messageCreate` handler for text ones — both just clear `awaitingJoinSince` and remove the entry; the 1-minute poll only ever has to notice the *timeout* case, not the success case.
-- `welcome-bot.js` — posts a rules embed (structured fields, server icon/branding, footer) with a verify button; grants a role on click; separately announces new joins (avatar, `@username`) in the arrival channel, rate-limited to once per **24h** per user (`lastAnnouncedByUser` timestamps persisted in `data/welcome-announced.json`) so a repeated leave/rejoin within the same day doesn't spam the arrival channel — unlike a one-time-ever flag, this still re-announces someone who comes back after a day away. "Nothing visible until verified" is entirely a manual Discord permission setup (documented in README.md), not something this bot enforces in code — it has no opinion on the rest of the server's channel structure.
-- `antiraid-bot.js` — shares `moderation-bot.js`'s `Client` (see above), no application of its own — the `Administrator` permission and privileged intents it needs come from that shared application. Detects join bursts, reacts with Discord-native primitives (verification level, invites/DMs pause via `setIncidentActions`, timeout/kick). `/raid-status`, `/lockdown`, `/unlock`, and `/signaler-vocal [raison]` — open to every member (not gated behind `ManageGuild` like the other three), reports the voice channel the *caller* is currently connected to (`interaction.member.voice.channel`, needs `GuildVoiceStates` — non-privileged, no portal toggle) to `ANTIRAID_ALERT_CHANNEL_ID` with who's present. This is the deliberate alternative to actual voice content moderation (transcription/recording), which this project has explicitly declined: legally risky without every participant's consent (recording-consent laws, likely minors on the server), and a single bot can only be connected to one voice channel per guild at a time anyway so "transcribe every voice channel" isn't achievable as described regardless of the legal question. `/signaler-vocal` puts a human in the loop instead of an automated content-based decision. Also maintains 2 unjoinable voice channels showing live member/online counts (bots excluded from both) — `ensureStatsChannels(guild, categoryId)` uses `ANTIRAID_STATS_CATEGORY_ID` (fetched directly) if set, otherwise finds-or-creates its own `📊 STATISTIQUES` category by name — read via `guild.members.fetch({ withPresences: true })` — needs the `GuildPresences` privileged intent (Presence Intent), since the cheaper REST "approximate counts" endpoint (`with_counts`) can't be filtered server-side and would count bots too. Event-driven, not polled: `guildMemberAdd`/`guildMemberRemove`/`presenceUpdate` (the last filtered to only online↔offline transitions, not every activity/status-text change) call `scheduleStatsSync()`, which renames immediately if the last rename was ≥6 min ago (Discord's real limit is 2 renames/10min per channel — 6 min is the safe floor) or schedules exactly one rename for whenever that cooldown ends. Deliberately has **no debounce/pending flag** for calls arriving while a rename is already scheduled — `refreshStatsChannels()` always reads Discord's *live* state when it finally runs, so those calls need no separate follow-up. A 30-min `setInterval` safety net re-syncs in case a presence event is dropped (Discord doesn't guarantee 100% delivery on large guilds). Also instant-bans any bot that joins and isn't in `ANTIRAID_ALLOWED_BOT_IDS` — that allowlist is fail-*open* by design (empty/unset = protection inactive) specifically to avoid a redeploy or fresh-server setup self-banning one of this project's own 2 applications (Modération, Bienvenue) before the list is populated.
+- **`repo-flex-bot.js`** — Classement/showcase self-service : modale (URL GitHub) → preuve
+  de propriété (code à coller temporairement dans le "About" GitHub) → Vérifier → Gemini
+  note la qualité (0-100) combinée à un score étoiles log-scalé
+  (`score = 0.6·starsScore + 0.4·aiScore`). Rejette forks/repos vides/déjà revendiqués.
+  1 analyse/personne/24h. Le Top 10 est supprimé+reposté (pas édité) à chaque nouveau flex
+  pour rester le dernier message du salon. Récompense l'XP via
+  `levels-bot.js`'s `awardRepoPost`/`awardRankBonus` (nouveau repo ou entrée dans le top 3).
+  Données : `data/repoflex-entries.json` (array, clé `owner/repo` en minuscules),
+  `data/repoflex-cooldown.json`, `data/repoflex-state.json` (IDs de message uniquement).
+
+- **`repo-store-bot.js`** — Annuaire communautaire : même flux de modale, mais SANS preuve
+  de propriété (simple soumission, pas un classement personnel) — Gemini fait un
+  accept/refuse de contenu + écrit le descriptif (`summary`, jusqu'à 3 `tags`). Poste en
+  fil dans un salon Forum (`REPO_STORE_FORUM_ID`, trouve/assortit les tags du forum) ou en
+  simple message si la cible n'est pas un forum. UI "Parcourir" (menu déroulant paginé,
+  éphémère) pour consulter sans re-requêter GitHub. Limite : 3 analyses/personne/24h
+  glissantes. Données : `data/repostore-entries.json` (array — **`tags` de l'IA n'est PAS
+  persisté dans l'entrée**, seulement utilisé pour assortir les tags du forum au moment du
+  post), `data/repostore-usage.json` (fenêtre glissante 24h), `data/repostore-state.json`.
+
+- **`dev-role-bot.js`** — Attribution du rôle Dev 100% automatisée par IA, zéro staff.
+  Bouton → `PrivateThread` avec code aléatoire → preuve via **GitHub** (code collé dans la
+  bio + lien profil, Gemini juge l'historique de repos) et/ou **photo** (capture d'écran de
+  code, un modèle vision vérifie que c'est lisible ET un vrai environnement de dev). L'une
+  des deux preuves suffit ; un double refus déclenche un cooldown de 24h ; un résultat
+  incertain/IA en panne ("retry") ne consomme rien et laisse le ticket ouvert — à
+  l'inverse du pattern "échec = escalade" de `tickets-bot.js`. Un compte GitHub ne peut
+  valider qu'un seul compte Discord (`data/devrole-links.json`). Le rôle Dev est
+  trouvé-ou-créé puis republié dans `process.env.DEV_ROLE` pour les autres bots (lecture
+  tardive via `currentDevRoleId()` dans `levels-bot.js`).
+
+- **`levels-bot.js`** — Système d'XP complet. Sources : messages (`MSG_XP=15`, cooldown
+  60s, ≥5 caractères), vocal (`VOICE_XP_PER_MIN=6`, seulement si ≥2 humains non-AFK/non-sourds
+  dans le salon), repo posté (`REPO_POST_XP=150`, appelé par repo-flex/repo-store), top 3
+  classement repo-flex (`RANKING_BONUS_XP=[500,300,150]`), parrainage
+  (`REFERRAL_XP_REWARD`, appelé par `referral-bot.js`). Le rôle `DEV_ROLE` double TOUT l'XP
+  gagné. Courbe : `xpToNext(level) = 5·level² + 50·level + 100` (cumulatif, jamais stocké —
+  recalculé depuis `xp` total). Un rôle "Niveau N" est créé à la demande et remplace le
+  précédent à chaque montée (plafonné visuellement à `LEVEL_MAX_ROLE`, défaut 30). Les
+  rôles de niveau sont gated derrière `WELCOME_VERIFIED_ROLE_ID`. `resyncAllRoles()` au
+  démarrage corrige les rôles de tout le monde via REST (`guild.members.list`, pas de
+  requête gateway). Données : `data/levels.json` — `{ users: { [discordId]:
+  {xp,msgs,voiceMin,repos,rankXp,lastMsgAt} }, roles: { [level]: roleId }, infoMessageId }`.
+  **Déblocage "Niveau 10+"** : au passage du niveau 10, `grantLevel10Unlock()` donne un rôle
+  PERMANENT "🔓 Niveau 10+" (jamais retiré, contrairement aux rôles "Niveau N" — stocké HORS
+  de `state.roles` pour ne pas être traité comme un rôle de palier à nettoyer). Ce rôle
+  partage l'accès à une catégorie "🔓 NIVEAU 10+" (`ensureLevel10Area`, créée/trouvée par
+  nom) avec `DEV_ROLE` et `RECHERCHE_DEV_ROLE_ID` (rôles du règlement "Dev" et "Recherche de
+  dev" — accès indépendant du niveau). Une catégorie séparée "🛠️ DEV ONLY"
+  (`ensureDevOnlyArea`) reste réservée à `DEV_ROLE` seul (ni Recherche de dev, ni niveau 10+).
+  Toutes les 30s (si `dirty`), les niveaux sont aussi poussés vers Supabase (voir "Site" plus
+  bas) via `supabase-sync.js` — best-effort, ne bloque jamais le bot.
+
+- **`lang-roles-bot.js`** — Sélecteur de rôles "langage de programmation" self-service
+  (~115 langages, 4 menus catégorisés, max 3 rôles/personne au total). Bouton → vue
+  éphémère pré-cochée. `pending` Map dédoublonne la création concurrente du même rôle.
+  `member.roles.set()` en un seul appel (snapshot complet) plutôt qu'add/remove séquentiel,
+  pour éviter les races.
+
+- **`afk-radio-bot.js`** — Salon vocal "chill" alimenté en continu : catalogue scanné sur
+  disque (`audio/ambiance/*`, `audio/musique/*`) mixé via deux entrées `ffmpeg` (`amix`) +
+  11 radios SomaFM hardcodées (miroirs de repli) + `audio/streams.json` optionnel.
+  S'arrête/redémarre automatiquement selon la présence humaine dans le salon. Les demandes
+  de morceau (bouton→modale) cherchent sur Audius puis Deezer (extraits 30s, explicite
+  exclu), chaque requête/résultat passe par `gemini.vetSong()` + une blocklist regex —
+  **fail-*closed*** (invérifiable = refusé), à l'inverse de la philosophie fail-open du
+  reste du projet, parce que le salon/panneau est visible par tout le serveur. Contrôles
+  (volume/menus/skip/stop) réservés à qui est physiquement dans le salon ou a
+  `ManageChannels`. Détection de crash-loop ffmpeg (3 morts en <5s = arrêt des tentatives).
+
+- **`referral-bot.js`** — Parrainage : un lien généré depuis le site est une invitation
+  Discord normale créée par le bot sur le salon configuré, enregistrée dans Supabase
+  (`referral_invites`, code → inviteur). Comme Discord ne dit jamais explicitement "cette
+  personne a utilisé l'invitation X", le bot garde un cache local `code → uses` et le
+  compare à chaque arrivée (`guildMemberAdd`) pour repérer lequel a augmenté — le pattern
+  standard discord.js pour ce problème (limite connue : deux arrivées quasi simultanées
+  peuvent brouiller l'attribution, accepté comme cas limite rare). La récompense n'est
+  versée qu'une fois par nouveau membre — pas par un check applicatif mais par la contrainte
+  `UNIQUE` sur `referral_rewards.new_member_discord_id` côté Supabase (voir
+  `supabase-sync.js`). Auto-parrainage explicitement exclu.
+
+### Le bot avec sa propre application
+
+- **`welcome-bot.js`** — Embed de règles (champs structurés, branding serveur) + bouton de
+  vérification qui donne un rôle. Annonce les arrivées (avatar, `@pseudo`), rate-limité à
+  une fois/24h/personne (`data/welcome-announced.json`) pour ne pas spammer un
+  leave/rejoin le même jour tout en ré-annonçant un retour après une vraie absence.
+  "Rien de visible avant vérification" est une permission Discord posée à la main
+  (README.md), pas une logique de ce bot.
+
+### Non câblé actuellement
+
+- **`securiter-bot.js`** — Voir la section dédiée plus haut (code présent, zéro appelant).
+  Quatre protections documentées dans le fichier lui-même si tu le réactives : anti-bot
+  (quarantaine en neutralisant d'abord le rôle managé du bot intrus, sinon ban), anti-spam
+  (flood/doublons/mentions de masse), anti-lookup (IP-loggers + mots de doxxing,
+  déobfuscation `[.]`/zero-width/NFKC), IA optionnelle sur signaux faibles
+  (`SOFT_SIGNALS`) avec verdict fermé (`none`/`scam_phishing`/`doxxing_lookup`) et circuit
+  breaker.
 
 ## Shared modules
 
-- `env.js` — `requireEnv(name)` throws (never `process.exit`) so each bot's own try/catch can disable just that bot on missing config, without killing the process the other four are running in.
-- `gemini.js` — hand-rolled REST client for the Gemini API (no SDK, plain `fetch`). `_generateContent()` centralizes the retry-on-503/429 logic; `ask()`, `moderate()` (structured JSON output via `responseSchema`), `analyzeTicketIntake()` (tickets' multi-turn triage — throws on failure rather than failing open, see tickets-bot.js below), `moderateChannelLabel()` (voice channel name/status checks, fails open), and `analyzeJoinBurst()` (antiraid) build on it. Moderation and channel-label detection fail *open* (treat unparseable output as "not a violation") — deliberate, a false negative is preferable to wrongly punishing someone or blocking a harmless action.
-- `store.js` — `loadJSON`/`saveJSON` against flat files in `data/` (gitignored), atomic writes (temp file + rename). Used by every bot (moderation, tickets, welcome) for state that should survive a restart. Deliberately *not* a real database: bot-hosting.net's console can't run install commands, so a native module like `better-sqlite3` risks silently failing to build there. **Never throws** — `loadJSON`/`saveJSON` are called synchronously at the top of each `startXBot()`, outside any try/catch (only `requireEnv()` calls are guarded there); a mkdir/write failure that propagated would unwind past the `startXBot()` call in `index.js` and skip every `startXBot()` after it in source order, silently defeating the whole per-bot-isolation design. So a `data/` access failure degrades to non-persistent mode (logged) instead of throwing.
+- `env.js` — `requireEnv(name)` throws (never `process.exit`) so each bot's own try/catch
+  can disable just that bot on missing config.
+- `env-alias.js` — `envAny()`/`requireAny()` : lit une variable sous plusieurs noms
+  candidats, et pour chacun essaie aussi la variante underscore↔tiret (certains panneaux
+  d'hébergement mangent les `_` en `-`).
+- `gemini.js` — client REST Gemini maison (`fetch`, pas de SDK). `_generateContent()`
+  centralise le retry 503/429. `ask()`, `moderate()` (JSON structuré), `analyzeTicketIntake()`
+  (jette plutôt que fail-open), `moderateChannelLabel()` (fail-open), `analyzeJoinBurst()`.
+- `gemini-models.js` — `generateWithFallback()` : essaie une chaîne de modèles Gemini
+  (modèle préféré puis `GEMINI_FALLBACK_MODELS` ou une liste par défaut de 4 modèles
+  gratuits), en passant au modèle suivant sur 429/404/5xx/timeout. Utilisé directement par
+  `repo-flex-bot.js`/`repo-store-bot.js`/`afk-radio-bot.js` (pas via `gemini.js`).
+- `store.js` — `loadJSON`/`saveJSON` contre des fichiers plats dans `data/` (gitignored),
+  écriture atomique. **Ne jette jamais** — un échec d'accès à `data/` dégrade en mode non
+  persistant (loggé) plutôt que de remonter et interrompre le chargement des bots suivants
+  dans `index.js`.
+- `supabase-sync.js` — **NOUVEAU.** Pont facultatif vers Supabase, utilisé uniquement par
+  `levels-bot.js` (miroir XP/niveaux) et `referral-bot.js` (lookup/anti-double-paiement des
+  parrainages) et par le futur pont de soumissions site→bot (voir "Site" ci-dessous). Même
+  philosophie que `store.js` : sans `SUPABASE_URL`/`SUPABASE_SERVICE_ROLE_KEY`, toutes ses
+  fonctions deviennent des no-op silencieux et les bots tournent exactement comme avant.
+  Chaque appel réseau est enveloppé (`safely()`) pour ne jamais remonter une panne Supabase
+  dans un handler d'événement Discord.
 
 ## Per-bot file pattern
 
 Every `*-bot.js` exports one `startXBot()` (called from `index.js`). Inside:
-1. `requireEnv()` calls wrapped in try/catch — logs and returns early if config is missing, rather than throwing past the caller.
-2. A `discord.js` `Client` with the intents that bot needs — except `tickets-bot.js` and `antiraid-bot.js`, which don't build their own `Client` at all and reuse `moderation-bot.js`'s instead (see "What this is" above); `moderation-bot.js`'s own intents are therefore the union of what all three need. Only `moderation-bot.js` (hence also tickets/antiraid) and `welcome-bot.js` have `requireEnv()` calls for a token — tickets/antiraid take a `modBot` parameter and check `modBot?.client` instead.
-3. Bots that register slash commands do it **per-guild** (`client.guilds.cache.first()?.commands`, falling back to `client.application.commands` if not yet in a guild), not globally — guild commands appear instantly, global ones can take up to an hour to propagate. Each command is registered through a local `registerCommand()` helper that catches its own error, so one bad command (e.g. a >100-char description tripping Discord's `BASE_TYPE_BAD_LENGTH`) can't abort registration of the ones after it in source order.
-4. A single standing message a bot posts once and later re-finds (welcome text, rules, ticket panel, live queue display) is tracked by **persisting the message ID** in that bot's state file and `messages.fetch(id)`-ing it directly, not by re-scanning the last N channel messages on every check. Scanning was the original approach everywhere and is still fine for a truly one-shot "post if missing" on a low-traffic channel, but anything re-edited repeatedly (a live-updating queue/counter) needs the persisted ID — on an active channel the message can scroll out of a 20-or-100-message window between checks, causing a duplicate post instead of an edit.
-5. A channel-resolution helper (`resolveChannel`/`resolveStaffChannel`/etc.) should always log the underlying Discord error on failure, not swallow it with `.catch(() => null)`. A missing-permission channel (Discord's `50001 Missing Access`) then fails *silently* everywhere that channel is used.
+1. `requireEnv()`/`requireAny()` calls wrapped in try/catch — logs and returns early if
+   config is missing.
+2. A `discord.js` `Client` with the intents that bot needs — sauf les neuf bots qui
+   réutilisent le `Client` de `moderation-bot.js` (voir "What this is"). Seuls
+   `moderation-bot.js` et `welcome-bot.js` ont des appels `requireEnv()` pour un TOKEN ;
+   les neuf autres prennent un paramètre `modBot` et vérifient `modBot?.client`.
+3. Bots that register slash commands do it **per-guild**, not globally, via
+   `registerCommand()` (catches its own error per command).
+4. Un message permanent re-trouvé (panneau, file, classement) est suivi par **ID de
+   message persisté**, pas par un re-scan des N derniers messages.
+5. Un helper de résolution de salon doit toujours logger l'erreur Discord sous-jacente, pas
+   l'avaler avec `.catch(() => null)`.
 
-`index.js` also installs process-wide `unhandledRejection`/`uncaughtException` handlers. Because all four bots share one process, an uncaught error in any single one used to be able to kill all four — and this hosting plan doesn't auto-restart on crash, so that meant total downtime until a manual restart. The handlers just log and keep running.
+`index.js` installe aussi des handlers `unhandledRejection`/`uncaughtException`
+process-wide — un crash non rattrapé dans un bot ne doit pas tuer les autres (pas de
+redémarrage auto sur ce plan d'hébergement).
+
+## Le site (`sitedcdevfr/`) et la base de données unique
+
+Demande produit : le site utilise l'auth Discord via Supabase, affiche le niveau/XP d'un
+membre, lui permet de poster sur repo-flex/repo-store, de générer un lien de parrainage, et
+vérifie l'âge (conformité RGPD) — tout en restant cohérent avec les données que les bots
+Discord gèrent déjà. **Décision retenue** (cf. discussion) : pas de migration totale de
+`store.js`/`data/*.json` vers Supabase — trop de risque de régression sur les bots critiques
+déjà en prod (modération, tickets, antiraid...). À la place :
+
+- **Les bots Discord restent la source de vérité** pour tout ce qui touche à Discord (XP,
+  rôles, invitations). `data/*.json` continue d'exister exactement comme avant pour TOUS les
+  bots, y compris `levels-bot.js`.
+- **Supabase (projet `sqdnelplpydmqdrjbhtf`, org `grenofar`/grokakala@proton.me, région
+  eu-central-1) est la SEULE base que le site touche**, et ne reçoit qu'un miroir de ce qui
+  doit être lisible par le site : niveaux/XP (`levels`), parrainage (`referral_invites`,
+  `referral_rewards`), profils/âge (`profiles`), et la file d'attente des soumissions
+  faites depuis le site (`site_submissions`). Schéma : `sitedcdevfr/supabase/migrations/
+  0001_init_dcdevfr_site_schema.sql` — **à appliquer manuellement** (SQL Editor du dashboard
+  Supabase, ou `supabase db push`) tant qu'un outil d'exécution de migration n'est pas
+  autorisé dans cet environnement.
+- **Le bot écrit dans Supabase** (clé `service_role`, jamais exposée au site) :
+  `levels-bot.js` pousse un batch de tous les niveaux toutes les 30s si quelque chose a
+  changé ; `referral-bot.js` vérifie/enregistre les récompenses de parrainage.
+- **Le site lit/écrit dans Supabase** (clé `anon`/publishable, RLS stricte — voir la
+  migration) : niveau/XP en lecture publique (classement), le reste scoppé à
+  `auth.uid()`.
+- **Appartenance au serveur** : vérifiée côté serveur (route Next.js) via l'API REST
+  Discord (`GET /guilds/{id}/members/{userId}`, bot token) — l'OAuth Discord seul ne le dit
+  pas (le scope `guilds` liste les serveurs de la PERSONNE, pas sa présence sur LE NÔTRE).
+  Si absent : lien d'invitation affiché (`https://discord.gg/Q3NmPUxEx2`).
+- **Parrainage depuis le site** : `POST /api/referral` crée une vraie invitation Discord
+  (bot token, salon `DISCORD_REFERRAL_CHANNEL_ID`) et l'enregistre dans
+  `referral_invites`. `referral-bot.js` (côté bot) fait l'attribution XP au moment où
+  quelqu'un rejoint réellement via ce lien — voir plus haut.
+- **Repo-flex/repo-store depuis le site** : le site écrit une ligne `pending` dans
+  `site_submissions` (RLS : chacun ne peut insérer/lire que ses propres lignes). **Pas
+  encore implémenté côté bot** : il reste à écrire un petit poller dans
+  `repo-flex-bot.js`/`repo-store-bot.js` (ou un module dédié) qui lit
+  `supabaseSync.listPendingSubmissions(kind)`, rejoue EXACTEMENT la même vérification
+  GitHub/Gemini que le flux Discord natif, poste le résultat dans le salon Discord
+  concerné, puis `supabaseSync.markSubmission(id, status, result)`. Tant que ce poller
+  n'existe pas, les soumissions faites depuis le site restent en `pending` indéfiniment —
+  à construire avant d'annoncer cette fonctionnalité aux membres.
+- **Vérification d'âge** : auto-déclarative (date de naissance, `SITE_MIN_AGE` défaut 16),
+  pas de KYC — standard pour ce type de site communautaire, voir
+  `sitedcdevfr/app/age-gate/`. Un refus supprime la session sans jamais persister la date
+  de naissance.
+
+Voir `sitedcdevfr/.env.example` pour les variables côté site, et les sections
+"Événements"/"Parrainage"/"Site" de `.env.example` (racine) pour les variables côté bot.
 
 ## Commands
 
-No build step, no lint config, no test suite.
+No build step, no lint config, no test suite (côté bots — le site a `next build`).
 
 ```bash
-npm install         # discord.js + dotenv only
-npm start            # runs index.js, starts all 4 bots against .env
+npm install         # discord.js + dotenv + @supabase/supabase-js
+npm start            # runs index.js, starts all configured bots against .env
 node --check <file>.js   # syntax-check a single file — the closest thing to linting here
 ```
 
 ### Verifying a bot without connecting it to Discord
 
-Never run `node index.js` (or call a `startXBot()`) with the real `.env` in place just to "check it starts" — `dotenv` will load real tokens and actually connect that bot to the live Discord server. To sanity-check `moderation-bot.js`'s (and by extension tickets/antiraid's) startup path, use a scratch environment with fake credentials and grep for the expected `DiscordjsError [TokenInvalid]` (proves the code reaches `client.login()` without a bug, without ever touching a real token) — remember `moderation-bot.js` itself never calls `.login()`, so call it explicitly:
+Never run `node index.js` with the real `.env` in place just to "check it starts". Use a
+scratch environment with fake credentials and grep for `DiscordjsError [TokenInvalid]` :
 
 ```bash
 env -i PATH="$PATH" MOD_DISCORD_TOKEN=fake GEMINI_API_KEY=fake \
   node -e "const m = require('./moderation-bot.js').startModerationBot(); m.client.login(m.discordToken);" 2>&1 | grep TokenInvalid
 ```
 
-To sanity-check `tickets-bot.js`/`antiraid-bot.js` in isolation, they just need *some* object with a `.client` — pass a throwaway fake `Client` rather than a real `modBot`, since their own code never calls `.login()` either. `welcome-bot.js` is the only other bot with its own token/`Client`, tested the same way as the snippet above with `WELCOME_DISCORD_TOKEN`/`WELCOME_CHANNEL_ID`/etc and `m.login()` (it still calls `.login()` internally, unlike `moderation-bot.js`). To test that a missing/invalid env var disables one bot without crashing the process, omit the required vars instead of stubbing them.
+Tous les modules qui prennent un `modBot` (tickets, antiraid, events, repo-flex,
+dev-role, repo-store, levels, lang-roles, afk-radio, referral) n'ont besoin que de
+`{ client: <fakeClient> }` — ils n'appellent jamais `.login()` eux-mêmes. `welcome-bot.js`
+se teste comme `moderation-bot.js` avec `WELCOME_DISCORD_TOKEN`/`m.login()`.
 
-Before using any less-common `discord.js` API (permission overwrite helpers, guild incident actions, role icons, etc.), grep it in `node_modules/discord.js/src` first rather than assuming the method name/shape.
+Before using any less-common `discord.js` API, grep it in `node_modules/discord.js/src`
+first rather than assuming the method name/shape.
 
-## Deployment (bot-hosting.net)
+## Deployment (bot-hosting.net pour les bots, Vercel pour le site)
 
-- Entry point is `index.js`; the platform's "Entry File" setting must point there.
-- First import only: GitHub sync strategy **"Replace all files"**. Every sync after that **must** use **"Merge"** — "Replace all files" deletes anything not tracked in git first, which would wipe `data/` (moderation strikes, ticket queue/cooldowns, welcome state) on every deploy.
-- Free tier has no crash auto-restart, hence the global error handlers described above — a bot process that dies stays dead until someone manually restarts it in the dashboard.
+- Bots : entry point `index.js`. Premier import : "Replace all files". Tous les suivants :
+  "Merge" impérativement (sinon `data/` est effacé à chaque déploiement). Pas de
+  redémarrage auto sur crash (free tier), d'où les handlers globaux dans `index.js`.
+- Site (`sitedcdevfr/`) : Vercel, build Next.js standard. Variables d'environnement à
+  renseigner dans le dashboard Vercel (voir `sitedcdevfr/.env.example`) — `DISCORD_BOT_TOKEN`
+  et `SUPABASE_SERVICE_ROLE_KEY` ne doivent JAMAIS être préfixées `NEXT_PUBLIC_` (sinon
+  exposées au navigateur).
 
-Full environment variable reference and Discord Developer Portal setup (intents, OAuth permissions per bot, which roles/channels need to exist beforehand) is in README.md — it's kept current there rather than duplicated here.
+Full environment variable reference and Discord Developer Portal setup is in README.md.
