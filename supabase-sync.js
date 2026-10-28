@@ -34,15 +34,16 @@ async function safely(label, fn, fallback) {
   }
 }
 
+// Remplacement complet (pas un upsert) : sinon quelqu'un qui a quitté le
+// serveur resterait affiché indéfiniment dans l'annuaire du site, puisqu'un
+// upsert n'efface jamais une ligne absente du payload — voir levels-bot.js,
+// qui ne pousse déjà que les membres actuellement sur le serveur.
 async function upsertLevels(rows) {
-  if (!rows.length) return;
-  await safely("upsert levels", async () => {
-    const { error } = await client.from("levels").upsert(
-      rows.map((r) => ({ ...r, updated_at: new Date().toISOString() })),
-      { onConflict: "discord_id" }
-    );
-    if (error) console.error("[supabase] upsert levels :", error.message);
-  });
+  await replaceAll(
+    "levels",
+    rows.map((r) => ({ ...r, updated_at: new Date().toISOString() })),
+    "discord_id"
+  );
 }
 
 /** Dernière invitation déjà créée pour ce parrain, ou null. Évite d'en créer une nouvelle à chaque clic. */
@@ -324,9 +325,9 @@ async function insertAnnouncement(row) {
 // upsert : sinon un repo supprimé côté bot (voir deleteEntry) resterait
 // visible indéfiniment côté site, puisqu'un upsert n'efface jamais une ligne
 // absente du payload. `rows` est toujours le tableau COMPLET et à jour.
-async function replaceAll(table, rows) {
+async function replaceAll(table, rows, pkCol = "key") {
   await safely(`replace ${table}`, async () => {
-    const { error: delErr } = await client.from(table).delete().not("key", "is", null);
+    const { error: delErr } = await client.from(table).delete().not(pkCol, "is", null);
     if (delErr) throw delErr;
     if (!rows.length) return;
     const { error: insErr } = await client.from(table).insert(rows);
