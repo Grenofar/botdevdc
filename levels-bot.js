@@ -548,10 +548,7 @@ function startLevelsBot(modBot) {
     ensureLevel10Area(guild, [process.env.RECHERCHE_DEV_ROLE_ID, currentDevRoleId()]);
     ensureDevOnlyArea(guild, currentDevRoleId());
 
-    setInterval(() => voiceTick(guild).catch((err) => console.error("[niveaux] Tick vocal :", err)), 60 * 1000);
-    setInterval(() => {
-      if (!dirty) return;
-      saveState();
+    const syncAllToSupabase = () => {
       const rows = Object.entries(state.users).map(([discord_id, u]) => ({
         discord_id,
         xp: u.xp,
@@ -561,7 +558,19 @@ function startLevelsBot(modBot) {
         rank_xp: u.rankXp,
         level: levelFromXp(u.xp).level,
       }));
-      supabaseSync.upsertLevels(rows).catch((err) => console.error("[niveaux] Synchro Supabase :", err));
+      return supabaseSync.upsertLevels(rows).catch((err) => console.error("[niveaux] Synchro Supabase :", err));
+    };
+    // Backfill au démarrage : sans ça, un compte dont l'XP n'a pas bougé
+    // depuis le dernier redémarrage (`dirty` resterait false) ne remonterait
+    // JAMAIS vers Supabase, même après avoir activé SUPABASE_URL/
+    // SUPABASE_SERVICE_ROLE_KEY — le site afficherait indéfiniment "Niveau 0".
+    syncAllToSupabase();
+
+    setInterval(() => voiceTick(guild).catch((err) => console.error("[niveaux] Tick vocal :", err)), 60 * 1000);
+    setInterval(() => {
+      if (!dirty) return;
+      saveState();
+      syncAllToSupabase();
     }, 30 * 1000);
     console.log("[niveaux] Système de niveaux démarré.");
   });
