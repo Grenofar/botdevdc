@@ -9,19 +9,19 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-**Treize bots/modules** Discord qui tournent dans **un seul process Node.js** (`index.js`) pour
+**Seize bots/modules** Discord qui tournent dans **un seul process Node.js** (`index.js`) pour
 un serveur communautaire de développeurs francophones, plus un **site web** (`sitedcdevfr/`,
 Next.js sur Vercel + Supabase) qui lit/écrit une partie de ces données. Un seul process pour
 les bots est une contrainte d'hébergement (bot-hosting.net free tier = un seul
 process/déploiement), pas un choix de design. `index.js` ne `require()` un bot que si son
 token/variable principale est réellement défini.
 
-**Deux applications/tokens Discord couvrent ces treize bots/modules** : `moderation-bot.js`
-ouvre un `Client` (token `MOD_DISCORD_TOKEN`) et ONZE autres modules s'attachent à ce MÊME
+**Deux applications/tokens Discord couvrent ces seize bots/modules** : `moderation-bot.js`
+ouvre un `Client` (token `MOD_DISCORD_TOKEN`) et QUATORZE autres modules s'attachent à ce MÊME
 `Client` au lieu d'ouvrir chacun leur propre connexion :
 `tickets-bot.js`, `antiraid-bot.js`, `events-bot.js`, `repo-flex-bot.js`, `dev-role-bot.js`,
 `repo-store-bot.js`, `levels-bot.js`, `lang-roles-bot.js`, `afk-radio-bot.js`,
-`referral-bot.js`, `gateway-bot.js`.
+`referral-bot.js`, `gateway-bot.js`, `giveaway-bot.js`, `announcements-bot.js`, `pro-bot.js`.
 Chacun de ces `startXBot(modBot)` reçoit l'objet que `startModerationBot()` renvoie
 (`{ applyStrike, client, discordToken }`, plus les exports propres à `levels-bot.js` —
 `awardRepoPost`/`awardRankBonus`/`awardReferral` — importés directement par les modules qui en
@@ -31,8 +31,8 @@ porte sans problème plusieurs listeners indépendants par événement, tant que
 / `levels_*`, etc.). La seule règle à respecter : `client.login()` ne doit être appelé
 qu'une fois TOUS les modules attachés — `startModerationBot()` ne l'appelle donc jamais,
 c'est `index.js` qui le fait (`modBot.client.login(modBot.discordToken)`) après avoir
-`require()`-é les onze autres. Si `MOD_DISCORD_TOKEN` est absent, `modBot` est `null` et
-aucun des onze autres ne démarre, même si leurs propres variables sont définies. Parce
+`require()`-é les quatorze autres. Si `MOD_DISCORD_TOKEN` est absent, `modBot` est `null` et
+aucun des quatorze autres ne démarre, même si leurs propres variables sont définies. Parce
 qu'ils partagent un `Client`, les intents de `moderation-bot.js` sont l'union de ce dont
 TOUS ont besoin : `Guilds`, `GuildMessages`, `MessageContent`, `GuildVoiceStates`,
 `GuildMembers`, `GuildPresences` (privilégié, pour l'anti-raid — à activer dans le Developer
@@ -85,7 +85,12 @@ support) — removed per product decision (no AI in the general dev-discussion c
   bloquées, ceux déjà dedans restent) tout en gardant `Connect` explicitement autorisé pour
   le créateur ; l'état ouvert/fermé n'est pas stocké à part, il est relu depuis l'overwrite
   `@everyone` à chaque clic (`isTempVoiceLocked()`), ce qui pilote aussi le libellé du
-  bouton.
+  bouton. Un second hub, **pro**, est lu à la volée dans `process.env.MOD_VOICE_HUB_PRO_CHANNEL_ID`
+  (publié par `pro-bot.js`) : les salons qu'il crée ne sont visibles/joignables que par
+  `DEV_ROLE` + `ENTREPRISE_ROLE_ID` (Membre masqué, `@everyone` sans Connect), et Fermer/Ouvrir y
+  bascule `Connect` sur ces deux rôles au lieu d'`@everyone` — `tempVoiceAccess` (mémoire,
+  channelId → cibles) dit sur quoi agir, sinon « Ouvrir » ouvrirait le salon à tout le monde.
+  Le créateur reçoit `ViewChannel`+`Connect` explicites dès la création.
 
 - **`tickets-bot.js`** — Triage IA-first : bouton "Prendre un ticket" ouvre un
   `PrivateThread` ; `intakeByThread` (mémoire, non persisté) suit la conversation ;
@@ -175,7 +180,8 @@ support) — removed per product decision (no AI in the general dev-discussion c
   partage l'accès à une catégorie "🔓 NIVEAU 10+" (`ensureLevel10Area`, créée/trouvée par
   nom) avec `DEV_ROLE` et `RECHERCHE_DEV_ROLE_ID` (rôles du règlement "Dev" et "Recherche de
   dev" — accès indépendant du niveau). Une catégorie séparée "🛠️ DEV ONLY"
-  (`ensureDevOnlyArea`) reste réservée à `DEV_ROLE` seul (ni Recherche de dev, ni niveau 10+).
+  (`ensureDevOnlyArea`) est réservée à `DEV_ROLE` et au rôle Entreprise (ni Recherche de dev,
+  ni niveau 10+).
   Toutes les 30s (si `dirty`), les niveaux sont aussi poussés vers Supabase (voir "Site" plus
   bas) via `supabase-sync.js` — best-effort, ne bloque jamais le bot.
 
@@ -207,6 +213,27 @@ support) — removed per product decision (no AI in the general dev-discussion c
   `UNIQUE` sur `referral_rewards.new_member_discord_id` côté Supabase (voir
   `supabase-sync.js`). Auto-parrainage explicitement exclu.
 
+- **`giveaway-bot.js`** — Giveaways créés depuis le site (dashboard, réservé à
+  `GIVEAWAY_ADMIN_IDS`), postés/tirés côté Discord. Exception à la règle du miroir : Supabase
+  (`giveaways`/`giveaway_entries`) est la SOURCE DE VÉRITÉ (la création vient du site), pas de
+  `data/*.json`. Inactif sans Supabase.
+
+- **`announcements-bot.js`** — Miroir en lecture seule : chaque message posté dans
+  `ANNOUNCEMENTS_CHANNEL_IDS` est copié vers Supabase pour le dashboard du site. N'écrit jamais
+  sur Discord. Inactif sans Supabase ou sans la variable.
+
+- **`pro-bot.js`** — Espace « 💼 EMPLOI & PRO », créé/retrouvé au démarrage (IDs dans
+  `data/pro-state.json`, repli par nom) : salon `💼・recherche-emploi` (lisible/écriture pour le
+  rôle Membre + Dev + Entreprise, guide `[OFFRE]`/`[RECHERCHE]` épinglé, suivi par ID de
+  message) et hub vocal `➕ Créer un vocal pro` (visible/joignable par Dev vérifié + Entreprise
+  seulement). Attend jusqu'à 60s que `dev-role-bot.js` publie `DEV_ROLE` avant de poser les
+  permissions, puis publie l'ID du hub dans `process.env.MOD_VOICE_HUB_PRO_CHANNEL_ID` pour
+  `moderation-bot.js`. Le rôle **Entreprise** vient de `entreprise-role.js`
+  (`ensureEntrepriseRole(guild)` : `ENTREPRISE_ROLE_ID`, sinon trouvé par nom, sinon créé — la
+  promesse en cours par serveur évite une double création, y compris entre le Client de
+  modération et celui de `welcome-bot.js`, même process), qui republie l'ID dans
+  `process.env.ENTREPRISE_ROLE_ID`.
+
 - **`gateway-bot.js`** — La passerelle Discord ↔ Supabase pour le site : le site ne parle
   **jamais** directement à l'API Discord (pas de token dans Vercel). Deux sens : (1) push —
   à chaque `guildMemberAdd`/`guildMemberRemove`, et resynchronisé en intégralité au
@@ -221,7 +248,9 @@ support) — removed per product decision (no AI in the general dev-discussion c
 ### Le bot avec sa propre application
 
 - **`welcome-bot.js`** — Embed de règles (champs structurés, branding serveur) + bouton de
-  vérification qui donne un rôle. Annonce les arrivées (avatar, `@pseudo`), rate-limité à
+  vérification qui donne un rôle. Un menu de profil propose **Dev / Non-dev / Entreprise**
+  (exclusifs, appliqués seulement au clic sur « J'accepte les règles ») ; « Entreprise »
+  passe par `entreprise-role.js` plutôt que par `welcome-state.json`. Annonce les arrivées (avatar, `@pseudo`), rate-limité à
   une fois/24h/personne (`data/welcome-announced.json`) pour ne pas spammer un
   leave/rejoin le même jour tout en ré-annonçant un retour après une vraie absence.
   "Rien de visible avant vérification" est une permission Discord posée à la main
@@ -275,10 +304,10 @@ support) — removed per product decision (no AI in the general dev-discussion c
 Every `*-bot.js` exports one `startXBot()` (called from `index.js`). Inside:
 1. `requireEnv()`/`requireAny()` calls wrapped in try/catch — logs and returns early if
    config is missing.
-2. A `discord.js` `Client` with the intents that bot needs — sauf les neuf bots qui
+2. A `discord.js` `Client` with the intents that bot needs — sauf les quatorze modules qui
    réutilisent le `Client` de `moderation-bot.js` (voir "What this is"). Seuls
    `moderation-bot.js` et `welcome-bot.js` ont des appels `requireEnv()` pour un TOKEN ;
-   les onze autres prennent un paramètre `modBot` et vérifient `modBot?.client`.
+   les quatorze autres prennent un paramètre `modBot` et vérifient `modBot?.client`.
 3. Bots that register slash commands do it **per-guild**, not globally, via
    `registerCommand()` (catches its own error per command).
 4. Un message permanent re-trouvé (panneau, file, classement) est suivi par **ID de

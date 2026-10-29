@@ -214,6 +214,9 @@ function startModerationBot() {
   // pas besoin de survivre à un redémarrage (un redémarrage pile pendant
   // qu'un salon temporaire existe est un cas limite acceptable).
   const tempVoiceOwners = new Map();
+  // channelId -> IDs (rôles ou @everyone) dont Fermer/Ouvrir bascule Connect :
+  // @everyone pour un salon public, Dev + Entreprise pour un salon pro.
+  const tempVoiceAccess = new Map();
 
   // Optionnel — salon où poster le panneau de boutons (liste des bannis /
   // débannir / lever quarantaine), en plus des commandes slash qui restent
@@ -261,6 +264,7 @@ function startModerationBot() {
   function scheduleTempVoiceCleanup(channel) {
     if (channel.members.size > 0) return;
     tempVoiceOwners.delete(channel.id);
+    tempVoiceAccess.delete(channel.id);
     channel.delete("Salon vocal temporaire vide").catch((err) => {
       console.error("[modération] Échec suppression salon vocal temporaire :", err);
     });
@@ -700,12 +704,16 @@ function startModerationBot() {
     return tempVoiceOwners.get(interaction.channelId) === interaction.user.id;
   }
 
-  // Pas de map séparée à maintenir pour "fermé/ouvert" : on relit l'état
-  // réel du salon (deny Connect sur @everyone), comme le reste du projet
-  // préfère lire l'état live plutôt que dupliquer un flag en mémoire.
+  function tempVoiceAccessTargets(channel) {
+    return tempVoiceAccess.get(channel.id) ?? [channel.guild.roles.everyone.id];
+  }
+
+  // Pas de flag "fermé/ouvert" à maintenir : on relit l'état réel du salon
+  // (Connect refusé sur la cible d'accès), comme le reste du projet préfère
+  // lire l'état live plutôt que dupliquer un flag en mémoire.
   function isTempVoiceLocked(channel) {
-    const everyoneOverwrite = channel.permissionOverwrites.cache.get(channel.guild.roles.everyone.id);
-    return !!everyoneOverwrite?.deny.has(PermissionFlagsBits.Connect);
+    const overwrite = channel.permissionOverwrites.cache.get(tempVoiceAccessTargets(channel)[0]);
+    return !!overwrite?.deny.has(PermissionFlagsBits.Connect);
   }
 
   // Panneau posté dans le chat du salon vocal temporaire lui-même (les
@@ -743,28 +751,44 @@ function startModerationBot() {
   // est en plus posté dans le chat du salon pour guider le créateur sans
   // qu'il ait besoin de connaître les menus natifs.
   client.on("voiceStateUpdate", async (oldState, newState) => {
-    if (!voiceHubChannelId) return;
+    // Hub pro (Dev vérifié + Entreprise) : créé et publié par pro-bot.js au
+    // démarrage, donc lu à la volée plutôt qu'au lancement de ce module.
+    const proHubId = process.env.MOD_VOICE_HUB_PRO_CHANNEL_ID || null;
+    if (!voiceHubChannelId && !proHubId) return;
 
-    if (newState.channelId === voiceHubChannelId && oldState.channelId !== voiceHubChannelId) {
+    const joinedHub =
+      newState.channelId &&
+      newState.channelId !== oldState.channelId &&
+      (newState.channelId === voiceHubChannelId || newState.channelId === proHubId);
+    if (joinedHub) {
       const hubChannel = newState.channel;
       const member = newState.member;
       if (!hubChannel || !member) return;
+      const everyoneId = hubChannel.guild.roles.everyone.id;
+      const isPro = newState.channelId === proHubId;
+      const proRoleIds = [process.env.DEV_ROLE, process.env.ENTREPRISE_ROLE_ID].filter(Boolean);
+      const talk = [PermissionFlagsBits.Connect, PermissionFlagsBits.Speak, PermissionFlagsBits.UseVAD, PermissionFlagsBits.Stream];
 
-      // Tout le monde doit pouvoir rejoindre et parler librement (vocal ou
-      // push-to-talk) dans ces salons — explicitement autorisé pour
-      // @everyone ici, par-dessus ce que la catégorie pourrait avoir en
-      // deny pour ces permissions précises (ex: un salon "sur demande
-      // seulement" ailleurs sur le serveur). Seul SetVoiceChannelStatus
-      // reste refusé à @everyone (réservé au créateur, voir plus bas).
+      // Hub public : tout le monde doit pouvoir rejoindre et parler librement
+      // (vocal ou push-to-talk) — explicitement autorisé pour @everyone, par-
+      // dessus ce que la catégorie pourrait refuser. Hub pro : seuls Dev
+      // vérifié et Entreprise voient/rejoignent, le rôle Membre est masqué
+      // (la catégorie emploi lui donne la vue). Dans les deux cas,
+      // SetVoiceChannelStatus reste refusé à @everyone (réservé au créateur).
+      const accessOverwrites = isPro
+        ? [
+            { id: everyoneId, deny: [PermissionFlagsBits.Connect, PermissionFlagsBits.SetVoiceChannelStatus] },
+            ...(memberRoleId ? [{ id: memberRoleId, deny: [PermissionFlagsBits.ViewChannel] }] : []),
+            ...proRoleIds.map((id) => ({ id, allow: [PermissionFlagsBits.ViewChannel, ...talk] })),
+          ]
+        : [{ id: everyoneId, allow: talk, deny: [PermissionFlagsBits.SetVoiceChannelStatus] }];
       const overwrites = categorySyncedOverwrites(hubChannel.parent, [
-        {
-          id: hubChannel.guild.roles.everyone.id,
-          allow: [PermissionFlagsBits.Connect, PermissionFlagsBits.Speak, PermissionFlagsBits.UseVAD, PermissionFlagsBits.Stream],
-          deny: [PermissionFlagsBits.SetVoiceChannelStatus],
-        },
+        ...accessOverwrites,
         {
           id: member.id,
           allow: [
+            PermissionFlagsBits.ViewChannel,
+            PermissionFlagsBits.Connect,
             PermissionFlagsBits.ManageChannels,
             PermissionFlagsBits.MoveMembers,
             PermissionFlagsBits.SetVoiceChannelStatus,
@@ -774,7 +798,7 @@ function startModerationBot() {
 
       const created = await hubChannel.guild.channels
         .create({
-          name: `🔊 Vocal de ${member.displayName}`.slice(0, 100),
+          name: `${isPro ? "💼 Vocal pro de" : "🔊 Vocal de"} ${member.displayName}`.slice(0, 100),
           type: ChannelType.GuildVoice,
           parent: hubChannel.parentId,
           permissionOverwrites: overwrites,
@@ -786,6 +810,7 @@ function startModerationBot() {
       if (!created) return;
 
       tempVoiceOwners.set(created.id, member.id);
+      tempVoiceAccess.set(created.id, isPro ? proRoleIds : [everyoneId]);
       await member.voice.setChannel(created).catch((err) => {
         console.error("[modération] Échec déplacement vers le salon vocal créé :", err);
       });
@@ -1128,21 +1153,10 @@ function startModerationBot() {
           return;
         }
         const channel = interaction.channel;
-        const everyoneId = channel.guild.roles.everyone.id;
         const locked = isTempVoiceLocked(channel);
-        if (locked) {
-          await channel.permissionOverwrites.edit(everyoneId, { Connect: true }).catch((err) => {
-            console.error("[modération] Échec réouverture du salon vocal :", err);
-          });
-        } else {
-          await channel.permissionOverwrites.edit(everyoneId, { Connect: false }).catch((err) => {
-            console.error("[modération] Échec fermeture du salon vocal :", err);
-          });
-          // Le créateur garde l'accès explicitement : son overwrite actuel
-          // n'autorise que Gérer les salons / Déplacer / Statut, pas Connexion
-          // — sans ça, le deny @everyone l'empêcherait lui aussi de revenir.
-          await channel.permissionOverwrites.edit(interaction.user.id, { Connect: true }).catch((err) => {
-            console.error("[modération] Échec maintien de l'accès créateur :", err);
+        for (const target of tempVoiceAccessTargets(channel)) {
+          await channel.permissionOverwrites.edit(target, { Connect: locked }).catch((err) => {
+            console.error(`[modération] Échec ${locked ? "réouverture" : "fermeture"} du salon vocal :`, err);
           });
         }
         // On édite le panneau existant au lieu de répondre par un nouveau

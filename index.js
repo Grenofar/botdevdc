@@ -34,6 +34,7 @@ if (process.env.MOD_DISCORD_TOKEN) {
     require("./gateway-bot").startGatewayBot(modBot);
     require("./giveaway-bot").startGiveawayBot(modBot);
     require("./announcements-bot").startAnnouncementsBot(modBot);
+    require("./pro-bot").startProBot(modBot);
     modBot.client.login(modBot.discordToken);
   }
 } else {

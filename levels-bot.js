@@ -25,6 +25,7 @@ const {
   PermissionFlagsBits,
 } = require("discord.js");
 const supabaseSync = require("./supabase-sync");
+const { ensureEntrepriseRole } = require("./entreprise-role");
 
 // --- Réglages -------------------------------------------------------------
 const DEFAULT_INFO_CHANNEL_ID = "1563283010789314591";
@@ -299,19 +300,20 @@ async function ensureLevel10Area(guild, extraRoleIds) {
   }).catch((err) => console.error("[niveaux] Catégorie Niveau 10+ :", err));
 }
 
-/** Dev only : réservé au rôle Dev (DEV_ROLE), pas à Recherche de dev ni au niveau. */
+/** Dev only : rôle Dev (DEV_ROLE) et rôle Entreprise — pas Recherche de dev ni le niveau. */
 async function ensureDevOnlyArea(guild, devRoleId) {
   if (!devRoleId) {
     console.log("[niveaux] DEV_ROLE absent — salon Dev only non créé pour l'instant.");
     return;
   }
+  const entrepriseRoleId = await ensureEntrepriseRole(guild);
   await ensureRestrictedArea({
     guild,
     categoryName: DEV_ONLY_CATEGORY_NAME,
     channelName: DEV_ONLY_CHANNEL_NAME,
     storedCategoryKey: "devOnlyCategoryId",
     storedChannelKey: "devOnlyChannelId",
-    roleIds: [devRoleId],
+    roleIds: [devRoleId, entrepriseRoleId].filter(Boolean),
   }).catch((err) => console.error("[niveaux] Catégorie Dev only :", err));
 }
 

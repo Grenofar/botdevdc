@@ -11,11 +11,14 @@ const {
 } = require("discord.js");
 const { requireEnv } = require("./env");
 const { loadJSON, saveJSON } = require("./store");
+const { ensureEntrepriseRole } = require("./entreprise-role");
 
 const VERIFY_BUTTON_ID = "welcome_verify";
 const PROFILE_MENU_ID = "welcome_profile";
 const PROFILE_DEV = "dev";
 const PROFILE_NODEV = "nodev";
+const PROFILE_ENTREPRISE = "entreprise";
+const PROFILES = [PROFILE_DEV, PROFILE_NODEV, PROFILE_ENTREPRISE];
 const ROLE_NAMES = { [PROFILE_DEV]: "Dev (non vérifié)", [PROFILE_NODEV]: "Non-dev" };
 const NOTIF_MENU_ID = "welcome_notifs";
 // Rôles de notification : un rôle différent par type de ping (créés à la demande, mentionnables).
@@ -107,9 +110,10 @@ function startWelcomeBot() {
         {
           name: "🧑‍💻 Questionnaire d'arrivée",
           value:
-            "Avant d'accepter, choisis dans le menu ci-dessous si tu es **développeur ou non** (deux rôles différents). " +
+            "Avant d'accepter, choisis ton profil dans le menu ci-dessous : **développeur**, **non-développeur** ou **entreprise**. " +
             "Les devs sont ensuite guidés vers un ticket automatisé pour obtenir le rôle **Dev** vérifié, " +
-            "puis choisissent leurs langages de programmation.",
+            "puis choisissent leurs langages de programmation. Les entreprises accèdent aux salons dev, " +
+            "au salon de recherche d'emploi et aux vocaux pro.",
         },
         {
           name: "🔔 Notifications (facultatif)",
@@ -142,10 +146,11 @@ function startWelcomeBot() {
     const menuRow = new ActionRowBuilder().addComponents(
       new StringSelectMenuBuilder()
         .setCustomId(PROFILE_MENU_ID)
-        .setPlaceholder("🧑‍💻 Es-tu développeur ? (à choisir avant d'accepter)")
+        .setPlaceholder("🧑‍💻 Ton profil : dev, non-dev ou entreprise (à choisir avant d'accepter)")
         .addOptions(
           { label: "Je suis développeur", value: PROFILE_DEV, emoji: "🧑‍💻", description: "Tu pourras demander le rôle Dev vérifié" },
-          { label: "Je ne suis pas développeur", value: PROFILE_NODEV, emoji: "🙂", description: "Accès au serveur sans le rôle Dev" }
+          { label: "Je ne suis pas développeur", value: PROFILE_NODEV, emoji: "🙂", description: "Accès au serveur sans le rôle Dev" },
+          { label: "Je représente une entreprise", value: PROFILE_ENTREPRISE, emoji: "🏢", description: "Accès aux salons dev, emploi et vocaux pro" }
         )
     );
     const notifRow = new ActionRowBuilder().addComponents(
@@ -245,6 +250,11 @@ function startWelcomeBot() {
     [PROFILE_NODEV]: process.env.WELCOME_ROLE_NODEV_ID || null,
   };
   async function ensureProfileRole(guild, kind) {
+    if (kind === PROFILE_ENTREPRISE) {
+      const id = await ensureEntrepriseRole(guild);
+      if (!id) throw new Error("rôle Entreprise indisponible");
+      return guild.roles.cache.get(id) ?? (await guild.roles.fetch(id));
+    }
     const known = [envRoleIds[kind], welcomeState.profileRoles[kind]].filter(Boolean).map((id) => guild.roles.cache.get(id)).find(Boolean);
     if (known) return known;
     await guild.roles.fetch().catch(() => {});
@@ -277,8 +287,8 @@ function startWelcomeBot() {
   }
 
   const currentProfile = (member) => {
-    for (const kind of [PROFILE_DEV, PROFILE_NODEV]) {
-      const id = envRoleIds[kind] || welcomeState.profileRoles[kind];
+    for (const kind of PROFILES) {
+      const id = kind === PROFILE_ENTREPRISE ? process.env.ENTREPRISE_ROLE_ID : envRoleIds[kind] || welcomeState.profileRoles[kind];
       if (id && member.roles.cache.has(id)) return kind;
     }
     return null;
@@ -300,9 +310,9 @@ function startWelcomeBot() {
 
   client.on("interactionCreate", async (interaction) => {
     try {
-      // Menu : dev ou pas -> on mémorise seulement le choix, aucun rôle donné, aucun message.
+      // Menu : profil -> on mémorise seulement le choix, aucun rôle donné, aucun message.
       if (interaction.isStringSelectMenu() && interaction.customId === PROFILE_MENU_ID) {
-        getPending(interaction.user.id).profile = interaction.values[0] === PROFILE_DEV ? PROFILE_DEV : PROFILE_NODEV;
+        getPending(interaction.user.id).profile = PROFILES.includes(interaction.values[0]) ? interaction.values[0] : PROFILE_NODEV;
         await interaction.deferUpdate();
         return;
       }
@@ -323,7 +333,7 @@ function startWelcomeBot() {
       const profile = pending.profile ?? currentProfile(member);
       if (!profile) {
         await interaction.editReply(
-          "❗ Avant d'accepter, choisis d'abord dans le **menu déroulant** si tu es développeur ou non, puis reclique sur **J'accepte les règles**."
+          "❗ Avant d'accepter, choisis d'abord ton **profil** dans le menu déroulant (dev, non-dev ou entreprise), puis reclique sur **J'accepte les règles**."
         );
         return;
       }
@@ -332,12 +342,13 @@ function startWelcomeBot() {
       const alreadyMember = member.roles.cache.has(verifiedRoleId);
       if (!alreadyMember) await member.roles.add(verifiedRoleId, "Règles acceptées");
 
-      // 2) Rôle de profil (un seul des deux à la fois)
-      const other = profile === PROFILE_DEV ? PROFILE_NODEV : PROFILE_DEV;
+      // 2) Rôle de profil (un seul des trois à la fois)
       const profileRole = await ensureProfileRole(interaction.guild, profile);
-      const otherRole = await ensureProfileRole(interaction.guild, other);
       if (!member.roles.cache.has(profileRole.id)) await member.roles.add(profileRole, "Questionnaire d'arrivée");
-      if (member.roles.cache.has(otherRole.id)) await member.roles.remove(otherRole, "Questionnaire d'arrivée");
+      for (const other of PROFILES.filter((k) => k !== profile)) {
+        const otherRole = await ensureProfileRole(interaction.guild, other);
+        if (member.roles.cache.has(otherRole.id)) await member.roles.remove(otherRole, "Questionnaire d'arrivée");
+      }
 
       // 3) Notifications : appliquées seulement si le menu a été touché (sinon on ne change rien)
       let notifLine = "";
@@ -355,7 +366,6 @@ function startWelcomeBot() {
       }
       pendingChoices.delete(interaction.user.id);
 
-      const chatChannel = mention(process.env.CHANNEL_ID, "#salon-avec-bot");
       const ticket = mention(process.env.TICKET_DEV_ROLE_GIVER, "le salon du ticket Dev");
       const disclaimer =
         "\n\n⚠️ **Rappel :** nous déclinons toute responsabilité en cas de problème avec d'autres membres " +
@@ -372,17 +382,19 @@ function startWelcomeBot() {
         await interaction.editReply(
           head +
             "\n**Pour obtenir le rôle Dev vérifié :**\n" +
-            `1️⃣ Va dans ${ticket} et clique sur le bouton : un **ticket automatisé** s'ouvre (preuve GitHub ou capture d'écran, vérifiée par une IA, sans le staff).\n` +
-            `2️⃣ Choisis tes **langages de programmation** dans ${langs}.\n\n` +
-            `Tu peux aussi essayer notre bot IA dans ${chatChannel}.` +
+            `1️⃣ Va dans ${ticket} et clique sur le bouton : un **ticket automatisé** s'ouvre (code dans ta bio GitHub, puis une IA note tes repos, sans le staff).\n` +
+            `2️⃣ Choisis tes **langages de programmation** dans ${langs}.` +
+            disclaimer
+        );
+      } else if (profile === PROFILE_ENTREPRISE) {
+        await interaction.editReply(
+          head +
+            "\n🏢 Tu as accès aux **salons dev**, au salon **recherche d'emploi** (pour publier tes offres) " +
+            "et au hub **vocal pro** réservé aux Dev vérifiés et aux entreprises." +
             disclaimer
         );
       } else {
-        await interaction.editReply(
-          head +
-            `\nTu peux essayer notre bot IA dans ${chatChannel}. Si tu codes un jour, tu pourras demander le rôle Dev depuis ${ticket}.` +
-            disclaimer
-        );
+        await interaction.editReply(head + `\nSi tu codes un jour, tu pourras demander le rôle Dev depuis ${ticket}.` + disclaimer);
       }
     } catch (err) {
       console.error("[bienvenue] Erreur lors de la vérification :", err);
