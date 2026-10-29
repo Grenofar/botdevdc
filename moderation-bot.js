@@ -55,9 +55,12 @@ const TEMP_RENAME_MODAL_ID = "mod_temp_rename_modal";
 const TEMP_RENAME_INPUT_ID = "mod_temp_rename_input";
 const TEMP_KICK_ID = "mod_temp_kick";
 const TEMP_KICK_SELECT_ID = "mod_temp_kick_select";
+const TEMP_BAN_ID = "mod_temp_ban";
+const TEMP_BAN_SELECT_ID = "mod_temp_ban_select";
 const TEMP_STATUS_ID = "mod_temp_status";
 const TEMP_STATUS_MODAL_ID = "mod_temp_status_modal";
 const TEMP_STATUS_INPUT_ID = "mod_temp_status_input";
+const TEMP_LOCK_ID = "mod_temp_lock";
 
 // Détection anti-scam/phishing par règles (pas par Gemini) : instantané,
 // gratuit, et fiable pour ce genre de pattern — contrairement au jugement
@@ -697,17 +700,34 @@ function startModerationBot() {
     return tempVoiceOwners.get(interaction.channelId) === interaction.user.id;
   }
 
+  // Pas de map séparée à maintenir pour "fermé/ouvert" : on relit l'état
+  // réel du salon (deny Connect sur @everyone), comme le reste du projet
+  // préfère lire l'état live plutôt que dupliquer un flag en mémoire.
+  function isTempVoiceLocked(channel) {
+    const everyoneOverwrite = channel.permissionOverwrites.cache.get(channel.guild.roles.everyone.id);
+    return !!everyoneOverwrite?.deny.has(PermissionFlagsBits.Connect);
+  }
+
   // Panneau posté dans le chat du salon vocal temporaire lui-même (les
   // salons vocaux ont leur propre chat texte intégré) — alternative
   // guidée aux permissions natives (que le créateur garde aussi, en plus).
-  function buildTempVoicePanel(ownerId) {
+  // `locked` pilote juste le libellé/style du bouton Fermer/Ouvrir ; ce même
+  // panneau est réédité en place (voir TEMP_LOCK_ID) plutôt que reposté à
+  // chaque clic, sinon le chat du salon sature de messages.
+  function buildTempVoicePanel(ownerId, locked) {
     const embed = new EmbedBuilder()
       .setColor(0x5865f2)
       .setDescription(`Salon géré par <@${ownerId}> — seul·e cette personne peut utiliser les boutons ci-dessous.`);
     const row = new ActionRowBuilder().addComponents(
       new ButtonBuilder().setCustomId(TEMP_RENAME_ID).setLabel("Renommer").setEmoji("✏️").setStyle(ButtonStyle.Secondary),
       new ButtonBuilder().setCustomId(TEMP_KICK_ID).setLabel("Kick").setEmoji("👋").setStyle(ButtonStyle.Danger),
-      new ButtonBuilder().setCustomId(TEMP_STATUS_ID).setLabel("Statut du salon").setEmoji("💬").setStyle(ButtonStyle.Secondary)
+      new ButtonBuilder().setCustomId(TEMP_BAN_ID).setLabel("Ban").setEmoji("🔨").setStyle(ButtonStyle.Danger),
+      new ButtonBuilder().setCustomId(TEMP_STATUS_ID).setLabel("Statut du salon").setEmoji("💬").setStyle(ButtonStyle.Secondary),
+      new ButtonBuilder()
+        .setCustomId(TEMP_LOCK_ID)
+        .setLabel(locked ? "Ouvrir" : "Fermer")
+        .setEmoji(locked ? "🔓" : "🔒")
+        .setStyle(locked ? ButtonStyle.Success : ButtonStyle.Secondary)
     );
     return { embeds: [embed], components: [row] };
   }
@@ -769,7 +789,7 @@ function startModerationBot() {
       await member.voice.setChannel(created).catch((err) => {
         console.error("[modération] Échec déplacement vers le salon vocal créé :", err);
       });
-      await created.send(buildTempVoicePanel(member.id)).catch((err) => {
+      await created.send(buildTempVoicePanel(member.id, false)).catch((err) => {
         console.error("[modération] Échec envoi du panneau du salon vocal temporaire :", err);
       });
       return;
@@ -1055,6 +1075,80 @@ function startModerationBot() {
           content: status ? `✅ Statut mis à jour : *${status}*` : "✅ Statut effacé.",
           ephemeral: true,
         });
+        return;
+      }
+
+      if (interaction.isButton() && interaction.customId === TEMP_BAN_ID) {
+        if (!isTempVoiceOwner(interaction)) {
+          await interaction.reply({ content: "Seul·e le créateur de ce salon peut faire ça.", ephemeral: true });
+          return;
+        }
+        const others = interaction.channel.members.filter((m) => m.id !== interaction.user.id);
+        if (others.size === 0) {
+          await interaction.reply({ content: "Personne d'autre dans ce salon pour l'instant.", ephemeral: true });
+          return;
+        }
+        const select = new StringSelectMenuBuilder()
+          .setCustomId(TEMP_BAN_SELECT_ID)
+          .setPlaceholder("Qui bannir de ce salon ?")
+          .addOptions([...others.values()].slice(0, 25).map((m) => ({ label: m.displayName, value: m.id })));
+        await interaction.reply({ components: [new ActionRowBuilder().addComponents(select)], ephemeral: true });
+        return;
+      }
+
+      if (interaction.isStringSelectMenu() && interaction.customId === TEMP_BAN_SELECT_ID) {
+        if (!isTempVoiceOwner(interaction)) {
+          await interaction.reply({ content: "Seul·e le créateur de ce salon peut faire ça.", ephemeral: true });
+          return;
+        }
+        const target = await interaction.guild.members.fetch(interaction.values[0]).catch(() => null);
+        if (!target) {
+          await interaction.update({ content: "Cette personne n'est plus disponible.", components: [] });
+          return;
+        }
+        // Ban = bloque CE salon précis pour cette personne (overwrite Connect
+        // refusé, ciblé sur son ID) en plus de la déconnexion immédiate si
+        // elle y est encore — pas un ban serveur (ça reste réservé au staff
+        // via le panneau de modération, PANEL_BAN_ID).
+        if (target.voice.channelId === interaction.channelId) {
+          await target.voice.disconnect().catch((err) => {
+            console.error("[modération] Échec déconnexion (ban salon vocal) :", err);
+          });
+        }
+        await interaction.channel.permissionOverwrites.edit(target.id, { Connect: false }).catch((err) => {
+          console.error("[modération] Échec ban (salon vocal) :", err);
+        });
+        await interaction.update({ content: `✅ ${target.displayName} a été banni·e de ce salon.`, components: [] });
+        return;
+      }
+
+      if (interaction.isButton() && interaction.customId === TEMP_LOCK_ID) {
+        if (!isTempVoiceOwner(interaction)) {
+          await interaction.reply({ content: "Seul·e le créateur de ce salon peut faire ça.", ephemeral: true });
+          return;
+        }
+        const channel = interaction.channel;
+        const everyoneId = channel.guild.roles.everyone.id;
+        const locked = isTempVoiceLocked(channel);
+        if (locked) {
+          await channel.permissionOverwrites.edit(everyoneId, { Connect: true }).catch((err) => {
+            console.error("[modération] Échec réouverture du salon vocal :", err);
+          });
+        } else {
+          await channel.permissionOverwrites.edit(everyoneId, { Connect: false }).catch((err) => {
+            console.error("[modération] Échec fermeture du salon vocal :", err);
+          });
+          // Le créateur garde l'accès explicitement : son overwrite actuel
+          // n'autorise que Gérer les salons / Déplacer / Statut, pas Connexion
+          // — sans ça, le deny @everyone l'empêcherait lui aussi de revenir.
+          await channel.permissionOverwrites.edit(interaction.user.id, { Connect: true }).catch((err) => {
+            console.error("[modération] Échec maintien de l'accès créateur :", err);
+          });
+        }
+        // On édite le panneau existant au lieu de répondre par un nouveau
+        // message : sinon chaque fermeture/ouverture ajoute un message dans
+        // le chat du salon et ça finit par saturer.
+        await interaction.update(buildTempVoicePanel(interaction.user.id, !locked));
         return;
       }
 

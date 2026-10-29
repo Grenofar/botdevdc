@@ -71,12 +71,21 @@ support) — removed per product decision (no AI in the general dev-discussion c
   (`MOD_PANEL_CHANNEL_ID`), qui re-vérifie `hasPerm()` indépendamment à chaque clic. `doBan()`
   ne passe jamais par `applyStrike()` (décision directe du staff). Avec
   `MOD_VOICE_HUB_CHANNEL_ID`, gère aussi un hub vocal "join-to-create" avec permissions
-  propriétaire (`ManageChannels`+`MoveMembers`+`SetVoiceChannelStatus`) et nettoyage différé
-  (~15s après que le salon soit vide). `categorySyncedOverwrites()` fusionne bit-à-bit les
-  permissions déjà présentes sur la catégorie parente plutôt que de les remplacer. Si
-  `GEMINI_API_KEY` est définie, un renommage/statut de salon vocal temporaire passe par
-  `gemini.moderateChannelLabel()` — rejeté avec raison plutôt qu'appliqué-puis-signalé, mais
-  fail-*open* comme `moderate()`.
+  propriétaire (`ManageChannels`+`MoveMembers`+`SetVoiceChannelStatus`) et suppression
+  immédiate dès que le salon se retrouve vide (pas de délai). `categorySyncedOverwrites()`
+  fusionne bit-à-bit les permissions déjà présentes sur la catégorie parente plutôt que de
+  les remplacer. Si `GEMINI_API_KEY` est définie, un renommage/statut de salon vocal
+  temporaire passe par `gemini.moderateChannelLabel()` — rejeté avec raison plutôt
+  qu'appliqué-puis-signalé, mais fail-*open* comme `moderate()`. Le panneau posté dans le
+  chat du salon (Renommer/Kick/Ban/Statut/Fermer-Ouvrir, réservés au créateur) est réédité en
+  place (`interaction.update()`) à chaque action plutôt que reposté, pour ne pas saturer le
+  chat. "Ban" y est un blocage scopé à CE salon (overwrite `Connect:false` ciblé sur l'ID de
+  la personne, pas un ban serveur — celui-là reste `PANEL_BAN_ID`/`doBan()`, réservé au
+  staff). "Fermer" bascule `Connect` pour `@everyone` sur le salon (nouvelles connexions
+  bloquées, ceux déjà dedans restent) tout en gardant `Connect` explicitement autorisé pour
+  le créateur ; l'état ouvert/fermé n'est pas stocké à part, il est relu depuis l'overwrite
+  `@everyone` à chaque clic (`isTempVoiceLocked()`), ce qui pilote aussi le libellé du
+  bouton.
 
 - **`tickets-bot.js`** — Triage IA-first : bouton "Prendre un ticket" ouvre un
   `PrivateThread` ; `intakeByThread` (mémoire, non persisté) suit la conversation ;
