@@ -9,6 +9,7 @@ const { loadJSON, saveJSON } = require("./store");
 const STATE_FILE = "devrole-state.json";
 const COOLDOWN_FILE = "devrole-cooldown.json";
 const LINKS_FILE = "devrole-links.json";
+const SCORES_FILE = "devrole-scores.json";
 
 const OPEN_BUTTON_ID = "devrole_open";
 
@@ -18,6 +19,15 @@ const TICKET_TTL_MS = 30 * 60 * 1000; // temps pour envoyer sa preuve
 // au-dessus de ce seuil, le rôle Dev est accordé. Remplace l'ancien binaire
 // isDeveloper+confidence par une seule note, plus simple à calibrer.
 const DEV_SCORE_THRESHOLD = 50;
+// Paliers donnés EN PLUS du rôle Dev selon la note (un seul à la fois, du plus
+// haut au plus bas). Le plus bas commence juste au-dessus du seuil.
+const SCORE_TIERS = [
+  { key: "expert", min: 90, name: "💎 Dev Expert", color: 0x9b59ff },
+  { key: "senior", min: 80, name: "🥇 Dev Senior", color: 0xf1c40f },
+  { key: "confirme", min: 65, name: "🥈 Dev Confirmé", color: 0xbdc3c7 },
+  { key: "junior", min: DEV_SCORE_THRESHOLD + 1, name: "🥉 Dev Junior", color: 0xcd7f32 },
+];
+const tierForScore = (score) => SCORE_TIERS.find((t) => score >= t.min) || null;
 
 // Extrait le pseudo GitHub d'un lien de profil (ou de repo) dans un message.
 function parseGithubLogin(text) {
@@ -37,6 +47,9 @@ function buildPanelMessage(devRoleId) {
         "🐙 **Comment ça marche** : tu ajoutes un code dans la bio de ton profil GitHub (preuve que le compte est bien le " +
         "tien), puis tu envoies le lien de ton profil. L'IA analyse ensuite l'ensemble de tes repos et leur donne une " +
         `note sur 100 — au-dessus de **${DEV_SCORE_THRESHOLD}/100**, le rôle est accordé automatiquement.\n\n` +
+        "🏅 **Ton palier suit ta note** : " +
+        SCORE_TIERS.slice().reverse().map((t) => `${t.name} (${t.min}+)`).join(" · ") +
+        ". Déjà Dev sans palier ? Reclique pour le recevoir.\n\n" +
         "⏳ Après un refus, tu pourras retenter dans 24 h."
     );
   const row = new ActionRowBuilder().addComponents(
@@ -65,7 +78,10 @@ function startDevRoleBot(modBot) {
   const geminiModel = process.env.GEMINI_MODEL || "gemini-3.6-flash";
   const client = modBot.client;
 
-  const state = loadJSON(STATE_FILE, { panelMessageId: null, devRoleId: null });
+  const state = loadJSON(STATE_FILE, { panelMessageId: null, devRoleId: null, tierRoles: {} });
+  if (!state.tierRoles) state.tierRoles = {};
+  // userId -> { score, login, at } : dernière note obtenue lors d'une validation.
+  const scores = loadJSON(SCORES_FILE, {});
 
   // Rôle Dev : DEV_ROLE s'il est défini et existe, sinon rôle mémorisé, sinon rôle nommé « Dev »,
   // sinon il est créé automatiquement. L'ID est aussi exposé dans process.env.DEV_ROLE pour les autres bots.
@@ -109,6 +125,45 @@ function startDevRoleBot(modBot) {
     const last = lastRefusalByUser.get(userId);
     return last ? Math.max(0, COOLDOWN_MS - (Date.now() - last)) : 0;
   }
+  // Rôle de palier : mémorisé, sinon trouvé par nom, sinon créé.
+  async function ensureTierRole(guild, tier) {
+    const known = state.tierRoles[tier.key] && guild.roles.cache.get(state.tierRoles[tier.key]);
+    if (known) return known;
+    await guild.roles.fetch().catch(() => {});
+    let role = guild.roles.cache.find((r) => !r.managed && r.name === tier.name);
+    role ??= await guild.roles
+      .create({ name: tier.name, colors: { primaryColor: tier.color }, reason: "Palier de note Dev" })
+      .catch((err) => {
+        console.error(`[dev-role] Impossible de créer le rôle ${tier.name} :`, err.message);
+        return null;
+      });
+    if (role && state.tierRoles[tier.key] !== role.id) {
+      state.tierRoles[tier.key] = role.id;
+      persistState();
+    }
+    return role;
+  }
+  const hasTierRole = (member) => SCORE_TIERS.some((t) => state.tierRoles[t.key] && member.roles.cache.has(state.tierRoles[t.key]));
+
+  // Donne le palier correspondant à la note et retire les autres. Renvoie le rôle donné.
+  async function applyTier(member, score) {
+    const tier = tierForScore(score);
+    let given = null;
+    for (const t of SCORE_TIERS) {
+      const role = await ensureTierRole(member.guild, t);
+      if (!role) continue;
+      if (t === tier) {
+        if (!member.roles.cache.has(role.id)) {
+          await member.roles.add(role, `Note Dev ${score}/100`).catch((err) => console.error("[dev-role] Ajout du palier :", err.message));
+        }
+        given = role;
+      } else if (member.roles.cache.has(role.id)) {
+        await member.roles.remove(role, "Palier remplacé").catch(() => {});
+      }
+    }
+    return given;
+  }
+
   // pseudo GitHub (minuscules) -> Discord userId : un compte GitHub ne peut
   // valider qu'une seule personne Discord.
   const githubLinks = loadJSON(LINKS_FILE, {});
@@ -258,6 +313,7 @@ function startDevRoleBot(modBot) {
       return {
         state: passed ? "passed" : "refused",
         githubLogin: profile.login,
+        score,
         text: `🐙 GitHub (**${profile.login}**) : ${passed ? "✅" : "❌"} ${score}/100 — ${String(verdict.reason || "").slice(0, 300)}`,
       };
     } catch (err) {
@@ -302,8 +358,10 @@ function startDevRoleBot(modBot) {
       if (!(interaction.isButton() && interaction.customId === OPEN_BUTTON_ID)) return;
 
       await ensureDevRole(interaction.guild);
-      if (devRoleId && interaction.member?.roles.cache.has(devRoleId)) {
-        await interaction.reply({ content: "Tu as déjà le rôle Dev 😉", ephemeral: true });
+      // Déjà Dev AVEC un palier : rien à faire. Déjà Dev SANS palier (validé
+      // avant l'arrivée des paliers) : il peut rouvrir un ticket pour l'obtenir.
+      if (devRoleId && interaction.member?.roles.cache.has(devRoleId) && hasTierRole(interaction.member)) {
+        await interaction.reply({ content: "Tu as déjà le rôle Dev et ton palier 😉", ephemeral: true });
         return;
       }
       const remaining = remainingCooldownMs(interaction.user.id);
@@ -409,8 +467,16 @@ function startDevRoleBot(modBot) {
           githubLinks[result.githubLogin.toLowerCase()] = userId;
           persistLinks();
         }
+        scores[userId] = { score: result.score, login: result.githubLogin, at: Date.now() };
+        saveJSON(SCORES_FILE, scores);
+        const tierRole = await applyTier(member, result.score);
         active.delete(message.channelId);
-        await message.channel.send(`${result.text}\n\n🎉 Bienvenue chez les devs ! Tu as maintenant le rôle <@&${devRoleId}>.`).catch(() => {});
+        await message.channel
+          .send(
+            `${result.text}\n\n🎉 Bienvenue chez les devs ! Tu as maintenant le rôle <@&${devRoleId}>` +
+              (tierRole ? ` et le palier <@&${tierRole.id}>.` : ".")
+          )
+          .catch(() => {});
         await message.channel.setArchived(true, "Rôle Dev attribué").catch(() => {});
         return;
       }
@@ -419,8 +485,15 @@ function startDevRoleBot(modBot) {
         lastRefusalByUser.set(userId, Date.now());
         persistCooldown();
         active.delete(message.channelId);
+        // Un Dev validé avant les paliers garde son rôle Dev : seul le palier lui manque.
+        const alreadyDev = devRoleId && message.member?.roles.cache.has(devRoleId);
         await message.channel
-          .send(`${result.text}\n\n❌ Demande refusée. Tu pourras retenter dans 24 h avec un profil plus complet.`)
+          .send(
+            `${result.text}\n\n` +
+              (alreadyDev
+                ? "Tu gardes ton rôle Dev, mais cette note ne donne pas encore de palier. Retente dans 24 h."
+                : "❌ Demande refusée. Tu pourras retenter dans 24 h avec un profil plus complet.")
+          )
           .catch(() => {});
         await message.channel.setArchived(true, "Demande du rôle Dev refusée").catch(() => {});
         return;

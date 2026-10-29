@@ -154,7 +154,12 @@ support) — removed per product decision (no AI in the general dev-discussion c
   que le compte est bien le sien), puis lien du profil envoyé dans le fil. Gemini analyse
   alors **tous les repos owned** du compte (`per_page=100`, pas un échantillon) et renvoie
   une note `score` sur 100 plutôt qu'un simple booléen — rôle accordé si `score > 50`
-  (`DEV_SCORE_THRESHOLD`). L'ancienne option "capture d'écran de code" a été retirée
+  (`DEV_SCORE_THRESHOLD`). En plus du rôle Dev, un **rôle de palier** suit la note
+  (`SCORE_TIERS` : 🥉 Dev Junior 51+, 🥈 Dev Confirmé 65+, 🥇 Dev Senior 80+, 💎 Dev Expert 90+ —
+  un seul à la fois, trouvés-ou-créés, IDs dans `devrole-state.json` → `tierRoles`) ; la dernière
+  note validée est gardée dans `data/devrole-scores.json` (`userId → {score, login, at}`). Un
+  membre déjà Dev mais sans palier (validé avant leur arrivée) peut rouvrir un ticket pour
+  l'obtenir ; s'il échoue, il garde son rôle Dev. L'ancienne option "capture d'écran de code" a été retirée
   (plus de vérification par photo/vision). Un refus déclenche un cooldown de 24h ; un
   résultat incertain/IA en panne ("retry") ne consomme rien et laisse le ticket ouvert — à
   l'inverse du pattern "échec = escalade" de `tickets-bot.js`. Un compte GitHub ne peut
