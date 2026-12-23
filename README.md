@@ -3,10 +3,9 @@
 Dix bots Discord en Node.js (discord.js), lancés dans le **même process**
 (un seul déploiement bot-hosting.net), pour une communauté de
 développeurs francophones, plus un site web compagnon
-([`sitedcdevfr/`](sitedcdevfr/), Next.js sur Vercel + Supabase). **Seulement
-deux applications Discord** (deux tokens) : le bot **Bienvenue** a la
-sienne, et **Modération + huit autres bots tournent tous sur le même
-compte Discord** (même `Client`) — chacun s'attache au `Client` créé par
+([`sitedcdevfr/`](sitedcdevfr/), Next.js sur Vercel + Supabase). **Une seule
+application Discord** (un seul token) : tous les bots, Bienvenue compris,
+**tournent sur le même compte Discord** (même `Client`) — chacun s'attache au `Client` créé par
 `moderation-bot.js` au lieu d'ouvrir sa propre connexion.
 
 > Cette section couvre la configuration/usage des 4 bots d'origine en
@@ -98,8 +97,8 @@ compte Discord** (même `Client`) — chacun s'attache au `Client` créé par
   immédiate au staff avec la liste de qui est présent, sans transcription
   ni écoute du vocal (juste un humain prévenu qui va voir par lui-même).
   Bannit aussi **instantanément** tout bot qui rejoint le serveur sans
-  figurer dans `ANTIRAID_ALLOWED_BOT_IDS` (liste blanche des 2 applications
-  Discord du projet — Modération et Bienvenue). Crée aussi une catégorie
+  figurer dans `ANTIRAID_ALLOWED_BOT_IDS` (liste blanche des bots
+  autorisés sur le serveur). Crée aussi une catégorie
   `📊 STATISTIQUES` avec 2 salons vocaux
   non-rejoignables affichant le nombre de membres et de connectés (bots
   exclus des deux comptes) — mis à jour **en temps réel** (le bot est
@@ -120,10 +119,10 @@ bot — voir la section déploiement plus bas.
 
 ## Prérequis
 
-- **Seulement 2 applications Discord** pour les 4 bots, créées sur le
+- **Une seule application Discord**, créée sur le
   [Discord Developer Portal](https://discord.com/developers/applications) :
-  une pour **Bienvenue**, une pour **Modération** — Tickets et Anti-raid
-  n'ont pas d'application à eux, ils s'attachent tous les deux au `Client`
+  celle de **Modération** — Bienvenue, Tickets et Anti-raid
+  n'ont pas d'application à eux, ils s'attachent tous au `Client`
   déjà créé par `moderation-bot.js` (pas de connexion ni de token séparés).
 - Une clé API Google AI (Gemini) sur [Google AI Studio](https://aistudio.google.com/apikey)
   (partagée par les bots modération, tickets et anti-raid — optionnelle
@@ -133,8 +132,7 @@ bot — voir la section déploiement plus bas.
 
 | Application Discord | Intents privilégiés à activer | Permissions à l'invitation |
 |---|---|---|
-| **Modération** (fait tourner Modération + Tickets + Anti-raid) | Message Content Intent, Server Members Intent, Presence Intent | **Administrator** |
-| **Bienvenue** | Server Members Intent | View Channels, Send Messages, Embed Links, Read Message History, Manage Roles |
+| **Modération** (fait tourner tous les bots) | Message Content Intent, Server Members Intent, Presence Intent | **Administrator** |
 
 ⚠️ **L'application Modération a `Administrator`, pas une liste de
 permissions précises** — volontaire : modération et anti-raid (qui
@@ -144,7 +142,7 @@ toutes les restrictions de salon pour ce rôle, et couvre aussi largement
 tout ce dont tickets a besoin (Embed Links, Create Private Threads,
 Manage Threads, Manage Channels, Manage Roles...) — pas besoin de cocher
 une liste détaillée, ni de réinviter cette application quand une
-fonctionnalité en ajoute une nouvelle (contrairement à Bienvenue).
+fonctionnalité en ajoute une nouvelle.
 
 Active ses 3 intents privilégiés (Message Content, Server Members,
 Presence) dans l'onglet **Bot** de cette application — Presence est
@@ -165,14 +163,13 @@ serveur (pas globalement) : elles apparaissent **immédiatement** après un
 redémarrage, pas besoin d'attendre — l'attente jusqu'à 1h ne concerne que
 les commandes globales, qu'on n'utilise pas ici.
 
-Pour le bot **Bienvenue**, après l'avoir invité, remonte son rôle
+Après avoir invité le bot, remonte son rôle
 au-dessus du rôle "vérifié" dans Paramètres du serveur → Rôles (sinon il
 n'aura pas le droit de l'attribuer). Le rôle Staff (`TICKETS_STAFF_ROLE_ID`
 / `ANTIRAID_STAFF_ROLE_ID`) doit être marqué "Mentionnable" (Paramètres du
 serveur → Rôles) pour que les pings fonctionnent vraiment.
 
-⚠️ **Embed Links** doit être accordée (couverte par `Administrator` ici,
-mais à vérifier pour Bienvenue) — sans elle, poster un embed échoue avec
+⚠️ **Embed Links** doit être accordée (couverte par `Administrator` ici) — sans elle, poster un embed échoue avec
 `DiscordAPIError[50013]: Missing Permissions`, même si "Send Messages" est
 bon. Une permission accordée au rôle au niveau du **serveur** ne suffit
 pas non plus si un salon a des **permissions personnalisées** (ex: lecture
@@ -214,7 +211,6 @@ imposer à ta place :
 | `TICKETS_PANEL_CHANNEL_ID`   | oui    | Tickets    | Salon "Prendre un ticket" — les fils de ticket y sont créés |
 | `TICKETS_STAFF_CHANNEL_ID`   | oui    | Tickets    | File d'attente + planification des rendez-vous (menus) |
 | `TICKETS_CATEGORY_ID`        | non    | Tickets    | Catégorie où créer les salons de rendez-vous (vocal/texte) |
-| `WELCOME_DISCORD_TOKEN`      | oui    | Bienvenue  | Token du bot                                          |
 | `WELCOME_CHANNEL_ID`         | oui    | Bienvenue  | Salon où poster les règles + le bouton                |
 | `WELCOME_ARRIVAL_CHANNEL_ID` | oui    | Bienvenue  | Salon où annoncer chaque nouvelle arrivée              |
 | `WELCOME_VERIFIED_ROLE_ID`   | oui    | Bienvenue  | Rôle donné une fois vérifié                            |
@@ -224,7 +220,7 @@ imposer à ta place :
 | `ANTIRAID_WINDOW_MS`         | non    | Anti-raid  | Fenêtre de détection en ms (défaut 10000)              |
 | `ANTIRAID_ALLOWED_BOT_IDS`   | non    | Anti-raid  | IDs des bots autorisés, séparés par virgules — vide = protection inactive |
 | `ANTIRAID_STATS_CATEGORY_ID` | non    | Anti-raid  | Catégorie existante pour les 2 salons stats — sans elle, le bot en crée une nouvelle |
-| `GEMINI_API_KEY`             | oui pour Tickets/Anti-raid ; optionnelle pour Mod | Mod + Anti-raid + Tickets | Clé API Google AI (Gemini) — sans elle, Modération perd la modération de ton (IA), garde l'anti-scam par règles |
+| `GEMINI_API_KEY`             | oui pour Anti-raid ; optionnelle pour Mod et Tickets | Mod + Anti-raid + Tickets | Clé API Google AI (Gemini) — sans elle, Modération perd la modération de ton (IA), garde l'anti-scam par règles |
 | `GEMINI_MODEL`               | non    | Mod + Anti-raid + Tickets | Force le même modèle partout (voir note ci-dessous) |
 | `EVENT_STAFF_CHANNEL_ID`     | oui    | Événements | Salon staff où poster le panneau "Créer un événement" |
 | `EVENT_CHANNEL_ID`           | oui    | Événements | Salon où annoncer l'événement créé |
@@ -584,7 +580,7 @@ alerte dans `ANTIRAID_ALERT_CHANNEL_ID`. ⚠️ Tant que cette variable est
 vide/absente, la protection est **inactive** (aucun bot n'est banni) —
 volontaire, pour ne pas risquer de bannir l'une des 2 applications
 légitimes du projet sur un serveur pas encore configuré. Remplis-la avec
-les 2 IDs (Modération et Bienvenue) **avant** d'inviter un nouveau bot,
+l'ID de chaque bot déjà présent **avant** d'inviter un nouveau bot,
 sinon il sera banni à son arrivée (clic droit sur le bot dans la liste des
 membres → Copier l'identifiant).
 

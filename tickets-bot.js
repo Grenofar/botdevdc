@@ -64,15 +64,19 @@ const NOT_PRIORITY_NOTICE =
   "⚠️ **Ce ticket n'est pas prioritaire.** Le staff le traitera quand il sera disponible, " +
   "sans ordre garanti — inutile de relancer ou de ping, ça ne le fera pas passer devant.";
 
-function buildPanelMessage() {
+function buildPanelMessage(aiEnabled) {
+  const intro = aiEnabled
+    ? "Clique ci-dessous pour prendre un ticket. Un fil privé s'ouvre : tu peux soit passer par une IA " +
+      "qui te pose quelques questions pour comprendre ta situation, soit tout expliquer directement " +
+      "sans IA.\n\nSi un admin doit intervenir, tu reçois un **salon textuel privé** avec le staff.\n\n"
+    : "Clique ci-dessous pour prendre un ticket. Un fil privé s'ouvre : décris-y ton problème et tu " +
+      "reçois un **salon textuel privé** avec le staff.\n\n";
   const embed = new EmbedBuilder()
     .setTitle(PANEL_TITLE)
     .setDescription(
-      "Clique ci-dessous pour prendre un ticket. Un fil privé s'ouvre : tu peux soit passer par une IA " +
-        "qui te pose quelques questions pour comprendre ta situation, soit tout expliquer directement " +
-        "sans IA.\n\nSi un admin doit intervenir, tu reçois un **salon textuel privé** avec le staff.\n\n" +
+      intro +
         "⚠️ **Un ticket n'est jamais prioritaire** — le staff répond quand il peut.\n" +
-        "⚠️ Si tu passes par l'IA, la conversation est analysée par une IA.\n" +
+        (aiEnabled ? "⚠️ Si tu passes par l'IA, la conversation est analysée par une IA.\n" : "") +
         "⏳ Limite : 1 ticket par jour et par personne."
     );
   const row = new ActionRowBuilder().addComponents(
@@ -120,7 +124,12 @@ function buildStaffPanelMessage(openTickets = []) {
   return { embeds: [embed], components: [buttonRow, userRow] };
 }
 
-function buildModeChoiceRow() {
+function buildModeChoiceRow(aiEnabled) {
+  if (!aiEnabled) {
+    return new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId(MODE_NOAI_ID).setLabel("Décrire mon problème").setEmoji("✍️").setStyle(ButtonStyle.Primary)
+    );
+  }
   return new ActionRowBuilder().addComponents(
     new ButtonBuilder().setCustomId(MODE_AI_ID).setLabel("Passer par l'IA").setEmoji("🤖").setStyle(ButtonStyle.Primary),
     new ButtonBuilder().setCustomId(MODE_NOAI_ID).setLabel("Sans IA").setEmoji("⏭️").setStyle(ButtonStyle.Secondary)
@@ -142,11 +151,10 @@ function startTicketsBot(modBot) {
     return;
   }
 
-  let staffRoleId, panelChannelId, geminiApiKey;
+  let staffRoleId, panelChannelId;
   try {
     staffRoleId = requireEnv("TICKETS_STAFF_ROLE_ID");
     panelChannelId = requireEnv("TICKETS_PANEL_CHANNEL_ID");
-    geminiApiKey = requireEnv("GEMINI_API_KEY");
   } catch (err) {
     console.error(`[tickets] ${err.message} — bot de tickets désactivé.`);
     return;
@@ -158,7 +166,12 @@ function startTicketsBot(modBot) {
   const configuredCategoryId = process.env.TICKETS_CATEGORY_ID || null;
   const staffChannelId = process.env.TICKETS_STAFF_CHANNEL_ID || null;
   const geminiModel = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
-  const gemini = new GeminiClient(geminiApiKey, geminiModel);
+  // Optionnelle : sans clé, les tickets fonctionnent quand même, mais sans
+  // l'entretien IA — la personne décrit son problème et le staff le reçoit.
+  const geminiApiKey = process.env.GEMINI_API_KEY || null;
+  const gemini = geminiApiKey ? new GeminiClient(geminiApiKey, geminiModel) : null;
+  const aiEnabled = Boolean(gemini);
+  if (!aiEnabled) console.log("[tickets] GEMINI_API_KEY absente — tickets sans entretien IA.");
 
   // Fils de ticket en cours (choix IA/sans IA, puis entretien) — non
   // persisté : un entretien perdu au redémarrage est un cas limite acceptable,
@@ -218,11 +231,11 @@ function startTicketsBot(modBot) {
       const existing = await channel.messages.fetch(ticketsState.panelMessageId).catch(() => null);
       if (existing) {
         // Met à jour le texte du panneau existant (le système a changé).
-        await existing.edit(buildPanelMessage()).catch(() => {});
+        await existing.edit(buildPanelMessage(aiEnabled)).catch(() => {});
         return;
       }
     }
-    const sent = await channel.send(buildPanelMessage()).catch((err) => {
+    const sent = await channel.send(buildPanelMessage(aiEnabled)).catch((err) => {
       console.error("[tickets] Impossible de poster le panneau automatiquement :", err);
       return null;
     });
@@ -629,13 +642,15 @@ function startTicketsBot(modBot) {
 
         await thread
           .send({
-            content:
-              `${interaction.user} comment veux-tu procéder ?\n\n` +
-              "🤖 **Passer par l'IA** : elle te pose des questions pour comprendre ta situation (la conversation " +
-              "est analysée par une IA) et peut régler certains cas toute seule.\n" +
-              "⏭️ **Sans IA** : tu expliques ton problème directement et le staff reçoit ton ticket tel quel.\n\n" +
-              NOT_PRIORITY_NOTICE,
-            components: [buildModeChoiceRow()],
+            content: aiEnabled
+              ? `${interaction.user} comment veux-tu procéder ?\n\n` +
+                "🤖 **Passer par l'IA** : elle te pose des questions pour comprendre ta situation (la conversation " +
+                "est analysée par une IA) et peut régler certains cas toute seule.\n" +
+                "⏭️ **Sans IA** : tu expliques ton problème directement et le staff reçoit ton ticket tel quel.\n\n" +
+                NOT_PRIORITY_NOTICE
+              : `${interaction.user} clique ci-dessous pour décrire ton problème : le staff recevra ton ticket tel quel.\n\n` +
+                NOT_PRIORITY_NOTICE,
+            components: [buildModeChoiceRow(aiEnabled)],
           })
           .catch(() => {});
 
@@ -648,6 +663,11 @@ function startTicketsBot(modBot) {
         const intake = intakeByThread.get(interaction.channelId);
         if (!intake || intake.userId !== interaction.user.id) {
           await interaction.reply({ content: "Ce choix est réservé à la personne qui a ouvert le ticket.", ephemeral: true });
+          return;
+        }
+        if (!aiEnabled) {
+          // Vieux message affiché avant que la clé Gemini ne soit retirée.
+          await interaction.reply({ content: "L'IA n'est pas disponible — utilise le bouton **Sans IA**.", ephemeral: true });
           return;
         }
         intake.started = true;
@@ -670,7 +690,7 @@ function startTicketsBot(modBot) {
         }
         const modal = new ModalBuilder()
           .setCustomId(NOAI_MODAL_ID)
-          .setTitle("Ticket sans IA")
+          .setTitle(aiEnabled ? "Ticket sans IA" : "Ton ticket")
           .addComponents(
             new ActionRowBuilder().addComponents(
               new TextInputBuilder()
@@ -701,7 +721,7 @@ function startTicketsBot(modBot) {
         });
         await interaction.editReply(
           channel
-            ? `✅ Ton salon de ticket est ouvert : ${channel}\nRappel : un ticket sans IA n'est pas prioritaire.`
+            ? `✅ Ton salon de ticket est ouvert : ${channel}\nRappel : ce ticket n'est pas prioritaire.`
             : "❌ Impossible de créer ton salon, réessaie plus tard."
         );
         return;

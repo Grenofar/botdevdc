@@ -13,11 +13,10 @@ process.on("uncaughtException", (err) => {
   console.error("[process] Exception non rattrapée :", err);
 });
 
-// Modération, Tickets et Anti-raid partagent tous le même compte Discord
-// (même Client, même token MOD_DISCORD_TOKEN) — seul Bienvenue a sa propre
-// application. startXBot(modBot) de chacun attache ses propres listeners
-// sur modBot.client sans ouvrir de connexion séparée ; le login() final
-// n'arrive qu'une fois les trois branchés dessus.
+// Tous les modules, Bienvenue compris, partagent le même compte Discord (même
+// Client, même token MOD_DISCORD_TOKEN). startXBot(modBot) de chacun attache
+// ses propres listeners sur modBot.client sans ouvrir de connexion séparée ;
+// le login() final n'arrive qu'une fois tous les modules branchés dessus.
 if (process.env.MOD_DISCORD_TOKEN) {
   const modBot = require("./moderation-bot").startModerationBot();
   if (modBot) {
@@ -35,16 +34,11 @@ if (process.env.MOD_DISCORD_TOKEN) {
     require("./giveaway-bot").startGiveawayBot(modBot);
     require("./announcements-bot").startAnnouncementsBot(modBot);
     require("./pro-bot").startProBot(modBot);
+    require("./welcome-bot").startWelcomeBot(modBot);
     modBot.client.login(modBot.discordToken);
   }
 } else {
   console.log(
-    "[modération] MOD_DISCORD_TOKEN absent — modération, tickets et anti-raid (qui en dépendent tous) ne démarrent pas."
+    "[modération] MOD_DISCORD_TOKEN absent — aucun module ne démarre (ils en dépendent tous)."
   );
-}
-
-if (process.env.WELCOME_DISCORD_TOKEN) {
-  require("./welcome-bot").startWelcomeBot();
-} else {
-  console.log("[bienvenue] WELCOME_DISCORD_TOKEN absent — bot de bienvenue non démarré.");
 }

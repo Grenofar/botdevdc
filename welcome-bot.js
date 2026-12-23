@@ -1,8 +1,6 @@
 "use strict";
 
 const {
-  Client,
-  GatewayIntentBits,
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
@@ -33,10 +31,17 @@ const ANNOUNCED_FILE = "welcome-announced.json";
 const STATE_FILE = "welcome-state.json";
 const ANNOUNCE_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 
-function startWelcomeBot() {
-  let discordToken, welcomeChannelId, verifiedRoleId, arrivalChannelId;
+// Rattaché au Client de moderation-bot.js, comme tous les autres modules : pas
+// de token ni de connexion à part, c'est index.js qui appelle login().
+function startWelcomeBot(modBot) {
+  if (!modBot?.client) {
+    console.log("[bienvenue] Client de modération absent — bienvenue non démarrée.");
+    return;
+  }
+  const { client } = modBot;
+
+  let welcomeChannelId, verifiedRoleId, arrivalChannelId;
   try {
-    discordToken = requireEnv("WELCOME_DISCORD_TOKEN");
     welcomeChannelId = requireEnv("WELCOME_CHANNEL_ID");
     verifiedRoleId = requireEnv("WELCOME_VERIFIED_ROLE_ID");
     arrivalChannelId = requireEnv("WELCOME_ARRIVAL_CHANNEL_ID");
@@ -193,10 +198,6 @@ function startWelcomeBot() {
       persistWelcomeState();
     }
   }
-
-  const client = new Client({
-    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers],
-  });
 
   client.once("clientReady", async () => {
     console.log(`[bienvenue] Connecté en tant que ${client.user.tag}`);
@@ -403,8 +404,6 @@ function startWelcomeBot() {
       else await interaction.reply(payload).catch(() => {});
     }
   });
-
-  client.login(discordToken);
 }
 
 module.exports = { startWelcomeBot };

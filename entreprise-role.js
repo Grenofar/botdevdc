@@ -1,9 +1,8 @@
 "use strict";
 
-// Rôle « Entreprise » partagé entre welcome-bot.js (son propre Client) et les
-// modules du Client de modération (levels, pro). Même process : la promesse en
-// cours, indexée par serveur, empêche deux clients de créer le rôle en double
-// s'ils le demandent au même moment.
+// Rôle « Entreprise » partagé entre welcome-bot.js, levels-bot.js et pro-bot.js.
+// Même process : la promesse en cours, indexée par serveur, empêche deux
+// modules de créer le rôle en double s'ils le demandent au même moment.
 const ROLE_NAME = "Entreprise";
 const pending = new Map();
 

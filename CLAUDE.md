@@ -16,12 +16,13 @@ les bots est une contrainte d'hébergement (bot-hosting.net free tier = un seul
 process/déploiement), pas un choix de design. `index.js` ne `require()` un bot que si son
 token/variable principale est réellement défini.
 
-**Deux applications/tokens Discord couvrent ces seize bots/modules** : `moderation-bot.js`
-ouvre un `Client` (token `MOD_DISCORD_TOKEN`) et QUATORZE autres modules s'attachent à ce MÊME
+**Une seule application/token Discord couvre tous les modules câblés** : `moderation-bot.js`
+ouvre un `Client` (token `MOD_DISCORD_TOKEN`) et QUINZE autres modules s'attachent à ce MÊME
 `Client` au lieu d'ouvrir chacun leur propre connexion :
 `tickets-bot.js`, `antiraid-bot.js`, `events-bot.js`, `repo-flex-bot.js`, `dev-role-bot.js`,
 `repo-store-bot.js`, `levels-bot.js`, `lang-roles-bot.js`, `afk-radio-bot.js`,
-`referral-bot.js`, `gateway-bot.js`, `giveaway-bot.js`, `announcements-bot.js`, `pro-bot.js`.
+`referral-bot.js`, `gateway-bot.js`, `giveaway-bot.js`, `announcements-bot.js`, `pro-bot.js`,
+`welcome-bot.js`.
 Chacun de ces `startXBot(modBot)` reçoit l'objet que `startModerationBot()` renvoie
 (`{ applyStrike, client, discordToken }`, plus les exports propres à `levels-bot.js` —
 `awardRepoPost`/`awardRankBonus`/`awardReferral` — importés directement par les modules qui en
@@ -31,23 +32,23 @@ porte sans problème plusieurs listeners indépendants par événement, tant que
 / `levels_*`, etc.). La seule règle à respecter : `client.login()` ne doit être appelé
 qu'une fois TOUS les modules attachés — `startModerationBot()` ne l'appelle donc jamais,
 c'est `index.js` qui le fait (`modBot.client.login(modBot.discordToken)`) après avoir
-`require()`-é les quatorze autres. Si `MOD_DISCORD_TOKEN` est absent, `modBot` est `null` et
-aucun des quatorze autres ne démarre, même si leurs propres variables sont définies. Parce
+`require()`-é les quinze autres. Si `MOD_DISCORD_TOKEN` est absent, `modBot` est `null` et
+aucun des quinze autres ne démarre, même si leurs propres variables sont définies. Parce
 qu'ils partagent un `Client`, les intents de `moderation-bot.js` sont l'union de ce dont
 TOUS ont besoin : `Guilds`, `GuildMessages`, `MessageContent`, `GuildVoiceStates`,
 `GuildMembers`, `GuildPresences` (privilégié, pour l'anti-raid — à activer dans le Developer
 Portal de l'application "Modération", pas seulement dans le code).
 
-**`welcome-bot.js`** a sa propre application/token (`WELCOME_DISCORD_TOKEN`) et appelle
-`.login()` lui-même.
+**`welcome-bot.js`** avait sa propre application/token (`WELCOME_DISCORD_TOKEN`) : il est
+désormais rattaché au `Client` partagé comme les autres, cette variable n'est plus lue.
 
 **`securiter-bot.js`** existe dans le repo, documente sa propre application
 (`SECURE_DISCORD_TOKEN`) et son propre `Client`, mais **n'est câblé nulle part** :
 `index.js` ne le `require()` pas, aucun autre fichier ne le fait, et il n'y a ni second
 entry point ni doc de déploiement séparé pour lui. C'est soit du code mort d'un plan
 abandonné, soit un bot pensé pour un déploiement bot-hosting.net séparé qui n'a jamais été
-créé. **Décision à prendre** : le câbler dans `index.js` (il devra alors tourner comme
-`welcome-bot.js`, avec son propre token et son propre `.login()`), le supprimer, ou
+créé. **Décision à prendre** : le câbler dans `index.js` (il devra alors tourner
+avec son propre token et son propre `.login()`), le supprimer, ou
 documenter explicitement un second déploiement. Tant que cette décision n'est pas prise,
 toute sa section ci-dessous décrit du code qui existe mais ne tourne pas.
 
@@ -56,7 +57,7 @@ support) — removed per product decision (no AI in the general dev-discussion c
 
 ### Les bots sur le Client partagé
 
-- **`moderation-bot.js`** — `GEMINI_API_KEY` optionnelle ici (unique parmi les bots IA) :
+- **`moderation-bot.js`** — `GEMINI_API_KEY` optionnelle ici (comme pour `tickets-bot.js`) :
   sans elle, seule la détection anti-scam/phishing par règles tourne (pas de modération de
   ton). Avec la clé, Gemini classe chaque message ; avertit aux 1er/2e écarts, bannit au
   3e (`BAN_THRESHOLD = 3`). Nécessite `Administrator`. `findDangerousAttachment()` détecte
@@ -92,7 +93,8 @@ support) — removed per product decision (no AI in the general dev-discussion c
   channelId → cibles) dit sur quoi agir, sinon « Ouvrir » ouvrirait le salon à tout le monde.
   Le créateur reçoit `ViewChannel`+`Connect` explicites dès la création.
 
-- **`tickets-bot.js`** — Triage IA-first : bouton "Prendre un ticket" ouvre un
+- **`tickets-bot.js`** — `GEMINI_API_KEY` optionnelle : sans elle, seul le chemin « sans IA »
+  est proposé (`aiEnabled`). Avec elle, triage IA-first : bouton "Prendre un ticket" ouvre un
   `PrivateThread` ; `intakeByThread` (mémoire, non persisté) suit la conversation ;
   `gemini.analyzeTicketIntake(history)` renvoie `done:false` (question suivante postée) ou
   `done:true` (`summary`/`severity` 1-5/`isMisuse`/`needsAdmin`/`preferredMode`). Contrairement
@@ -235,8 +237,8 @@ support) — removed per product decision (no AI in the general dev-discussion c
   permissions, puis publie l'ID du hub dans `process.env.MOD_VOICE_HUB_PRO_CHANNEL_ID` pour
   `moderation-bot.js`. Le rôle **Entreprise** vient de `entreprise-role.js`
   (`ensureEntrepriseRole(guild)` : `ENTREPRISE_ROLE_ID`, sinon trouvé par nom, sinon créé — la
-  promesse en cours par serveur évite une double création, y compris entre le Client de
-  modération et celui de `welcome-bot.js`, même process), qui republie l'ID dans
+  promesse en cours par serveur évite une double création, y compris entre
+  `pro-bot.js` et `welcome-bot.js`), qui republie l'ID dans
   `process.env.ENTREPRISE_ROLE_ID`.
 
 - **`gateway-bot.js`** — La passerelle Discord ↔ Supabase pour le site : le site ne parle
@@ -250,7 +252,7 @@ support) — removed per product decision (no AI in the general dev-discussion c
   Inactif (no-op) sans `SUPABASE_URL`/`SUPABASE_SERVICE_ROLE_KEY`, comme tout ce qui dépend
   de `supabase-sync.js`.
 
-### Le bot avec sa propre application
+### Accueil (Client partagé lui aussi)
 
 - **`welcome-bot.js`** — Embed de règles (champs structurés, branding serveur) + bouton de
   vérification qui donne un rôle. Un menu de profil propose **Dev / Non-dev / Entreprise**
@@ -309,10 +311,10 @@ support) — removed per product decision (no AI in the general dev-discussion c
 Every `*-bot.js` exports one `startXBot()` (called from `index.js`). Inside:
 1. `requireEnv()`/`requireAny()` calls wrapped in try/catch — logs and returns early if
    config is missing.
-2. A `discord.js` `Client` with the intents that bot needs — sauf les quatorze modules qui
-   réutilisent le `Client` de `moderation-bot.js` (voir "What this is"). Seuls
-   `moderation-bot.js` et `welcome-bot.js` ont des appels `requireEnv()` pour un TOKEN ;
-   les quatorze autres prennent un paramètre `modBot` et vérifient `modBot?.client`.
+2. A `discord.js` `Client` with the intents that bot needs — sauf les quinze modules qui
+   réutilisent le `Client` de `moderation-bot.js` (voir "What this is"). Seul
+   `moderation-bot.js` a un appel `requireEnv()` pour un TOKEN ;
+   les quinze autres prennent un paramètre `modBot` et vérifient `modBot?.client`.
 3. Bots that register slash commands do it **per-guild**, not globally, via
    `registerCommand()` (catches its own error per command).
 4. Un message permanent re-trouvé (panneau, file, classement) est suivi par **ID de
@@ -412,7 +414,7 @@ env -i PATH="$PATH" MOD_DISCORD_TOKEN=fake GEMINI_API_KEY=fake \
 Tous les modules qui prennent un `modBot` (tickets, antiraid, events, repo-flex,
 dev-role, repo-store, levels, lang-roles, afk-radio, referral) n'ont besoin que de
 `{ client: <fakeClient> }` — ils n'appellent jamais `.login()` eux-mêmes. `welcome-bot.js`
-se teste comme `moderation-bot.js` avec `WELCOME_DISCORD_TOKEN`/`m.login()`.
+se teste de la même façon.
 
 Before using any less-common `discord.js` API, grep it in `node_modules/discord.js/src`
 first rather than assuming the method name/shape.
