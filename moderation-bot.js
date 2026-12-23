@@ -254,6 +254,10 @@ function startModerationBot() {
       GatewayIntentBits.GuildMembers,
       GatewayIntentBits.GuildPresences,
     ],
+    // Le bot est Administrator : sans ça, un texte écrit par un membre (ou par
+    // l'IA à sa demande) et renvoyé par le bot pourrait ping @everyone ou un rôle.
+    // Un envoi qui doit vraiment ping le précise lui-même (allowedMentions).
+    allowedMentions: { parse: ["users"], repliedUser: true },
   });
 
   // Supprime un salon vocal temporaire dès qu'il est vide. Appelé depuis

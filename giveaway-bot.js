@@ -8,6 +8,7 @@
 // perdre si ce module est désactivé (SUPABASE_URL absent), il ne fait juste
 // rien plutôt que de dégrader un historique local.
 
+const { randomInt } = require("crypto");
 const { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder, MessageFlags } = require("discord.js");
 const supabaseSync = require("./supabase-sync");
 
@@ -40,7 +41,8 @@ function buildEmbed(giveaway, { ended = false, winners = [] } = {}) {
 }
 
 async function postGiveaway(guild, giveaway) {
-  if (ADMIN_IDS.length && !ADMIN_IDS.includes(giveaway.creator_discord_id)) {
+  // Liste vide = personne : un giveaway est refusé plutôt que posté sans contrôle.
+  if (!ADMIN_IDS.includes(giveaway.creator_discord_id)) {
     return supabaseSync.cancelGiveaway(giveaway.id, "Créateur non autorisé");
   }
   const channel = await guild.channels.fetch(giveaway.channel_id).catch(() => null);
@@ -68,7 +70,7 @@ function pickWinners(entries, count) {
   const pool = [...entries];
   const winners = [];
   while (pool.length && winners.length < count) {
-    winners.push(pool.splice(Math.floor(Math.random() * pool.length), 1)[0]);
+    winners.push(pool.splice(randomInt(pool.length), 1)[0]);
   }
   return winners;
 }

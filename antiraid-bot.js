@@ -291,7 +291,7 @@ function startAntiRaidBot(modBot) {
 
     const alertChannel = await resolveChannel(guild, alertChannelId);
     const sentAlert = await alertChannel
-      ?.send({ content: `<@&${staffRoleId}>`, embeds: [buildAlertEmbed(description, 0xed4245)] })
+      ?.send({ content: `<@&${staffRoleId}>`, allowedMentions: { roles: [staffRoleId] }, embeds: [buildAlertEmbed(description, 0xed4245)] })
       .catch((err) => {
         console.error("[antiraid] Échec envoi de l'alerte :", err);
         return null;
@@ -483,7 +483,7 @@ function startAntiRaidBot(modBot) {
           .setTimestamp();
 
         await alertChannel
-          ?.send({ content: `<@&${staffRoleId}>`, embeds: [embed] })
+          ?.send({ content: `<@&${staffRoleId}>`, allowedMentions: { roles: [staffRoleId] }, embeds: [embed] })
           .catch((err) => console.error("[antiraid] Échec envoi du signalement vocal :", err));
 
         await interaction.reply({ content: "Signalement envoyé au staff, merci.", ephemeral: true });
